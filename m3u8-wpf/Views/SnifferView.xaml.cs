@@ -1,0 +1,279 @@
+using System.Collections.ObjectModel;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using KTM3u8DL.Models;
+using KTM3u8Downloader;
+using Microsoft.Web.WebView2.Core;
+
+namespace KTM3u8DL.Views;
+
+public partial class SnifferView : UserControl
+{
+    private readonly ObservableCollection<SniffedMediaItem> _items = new();
+    private readonly HashSet<string> _seenUrls = new(StringComparer.OrdinalIgnoreCase);
+    private bool _initialized;
+    private bool _initializing;
+
+    public event Action<SniffedMediaItem, bool> DownloadRequested; // (item, directEnqueue)
+
+    public SnifferView()
+    {
+        InitializeComponent();
+        SniffedList.ItemsSource = _items;
+    }
+
+    public async Task EnsureInitializedAsync()
+    {
+        if (_initialized || _initializing) return;
+        _initializing = true;
+
+        try
+        {
+            string userDataDir = Path.Combine(AppPaths.ConfigDir, "WebView2Data");
+            Directory.CreateDirectory(userDataDir);
+
+            var env = await CoreWebView2Environment.CreateAsync(null, userDataDir);
+            await WebView.EnsureCoreWebView2Async(env);
+
+            var core = WebView.CoreWebView2;
+            core.Settings.AreDefaultContextMenusEnabled = true;
+            core.Settings.IsStatusBarEnabled = false;
+
+            core.NavigationStarting += (_, e) =>
+            {
+                Dispatcher.BeginInvoke(() => TxtUrl.Text = e.Uri);
+            };
+            core.SourceChanged += (_, _) =>
+            {
+                Dispatcher.BeginInvoke(() => TxtUrl.Text = WebView.Source?.ToString() ?? "");
+            };
+
+            // 拦截所有网络请求，捕获 m3u8 / mpd 与实时请求头
+            core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+            core.WebResourceRequested += Core_WebResourceRequested;
+            core.WebResourceResponseReceived += Core_WebResourceResponseReceived;
+
+            // 新窗口拦截：在当前页打开，避免弹出独立浏览器窗口丢失嗅探上下文
+            core.NewWindowRequested += (_, e) =>
+            {
+                e.Handled = true;
+                if (!string.IsNullOrWhiteSpace(e.Uri))
+                    core.Navigate(e.Uri);
+            };
+
+            _initialized = true;
+            InitOverlay.Visibility = Visibility.Collapsed;
+            core.Navigate("https://www.bing.com");
+        }
+        catch (Exception ex)
+        {
+            TxtInitStatus.Text = "WebView2 初始化失败（可能未安装 Edge WebView2 运行时）：" + ex.Message;
+        }
+        finally
+        {
+            _initializing = false;
+        }
+    }
+
+    private async void Core_WebResourceRequested(object sender, CoreWebView2WebResourceRequestedEventArgs e)
+    {
+        try
+        {
+            string url = e.Request.Uri;
+            if (!IsTargetMediaUrl(url)) return;
+
+            var headersList = new List<string>();
+            foreach (var h in e.Request.Headers)
+            {
+                if (h.Key.Equals("Referer", StringComparison.OrdinalIgnoreCase) ||
+                    h.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase) ||
+                    h.Key.Equals("Origin", StringComparison.OrdinalIgnoreCase) ||
+                    h.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase))
+                {
+                    string cleanVal = h.Value.Replace("|", "").Replace("\r", "").Replace("\n", "");
+                    headersList.Add($"{h.Key}: {cleanVal}");
+                }
+            }
+
+            string pageTitle = WebView.CoreWebView2?.DocumentTitle ?? "";
+            string pageUrl = WebView.CoreWebView2?.Source ?? "";
+
+            // 异步补充该域名下的实时 Cookie
+            try
+            {
+                var cookies = await WebView.CoreWebView2.CookieManager.GetCookiesAsync(url);
+                if (cookies != null && cookies.Count > 0)
+                {
+                    string cookieStr = string.Join("; ", cookies.Select(c => $"{c.Name}={c.Value}"));
+                    cookieStr = cookieStr.Replace("|", "").Replace("\r", "").Replace("\n", "");
+                    headersList.Add($"Cookie: {cookieStr}");
+                }
+            }
+            catch { }
+
+            string mediaType = url.Contains(".mpd", StringComparison.OrdinalIgnoreCase) ? "MPD" : "M3U8";
+            AddCapturedItem(url, mediaType, pageTitle, pageUrl, string.Join("|", headersList), "");
+        }
+        catch { }
+    }
+
+    private void Core_WebResourceResponseReceived(object sender, CoreWebView2WebResourceResponseReceivedEventArgs e)
+    {
+        try
+        {
+            string url = e.Request.Uri;
+            string ct = "";
+            if (e.Response.Headers.Contains("Content-Type"))
+                ct = e.Response.Headers.GetHeader("Content-Type");
+
+            bool isHlsMime = ct.Contains("mpegurl", StringComparison.OrdinalIgnoreCase);
+            bool isDashMime = ct.Contains("dash+xml", StringComparison.OrdinalIgnoreCase);
+            bool isVideoMime = (ct.StartsWith("video/", StringComparison.OrdinalIgnoreCase) || ct.StartsWith("audio/", StringComparison.OrdinalIgnoreCase))
+                               && !url.Contains(".ts", StringComparison.OrdinalIgnoreCase)
+                               && !url.Contains(".m4s", StringComparison.OrdinalIgnoreCase);
+
+            if (!isHlsMime && !isDashMime && !isVideoMime && !IsTargetMediaUrl(url)) return;
+
+            string mediaType = (isDashMime || url.Contains(".mpd", StringComparison.OrdinalIgnoreCase)) ? "MPD"
+                : (isHlsMime || url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase)) ? "M3U8"
+                : "直链";
+            string pageTitle = WebView.CoreWebView2?.DocumentTitle ?? "";
+            string pageUrl = WebView.CoreWebView2?.Source ?? "";
+
+            var headersList = new List<string>();
+            foreach (var h in e.Request.Headers)
+            {
+                if (h.Key.Equals("Referer", StringComparison.OrdinalIgnoreCase) ||
+                    h.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase) ||
+                    h.Key.Equals("Origin", StringComparison.OrdinalIgnoreCase))
+                {
+                    headersList.Add($"{h.Key}: {h.Value.Replace("|", "")}");
+                }
+            }
+
+            AddCapturedItem(url, mediaType, pageTitle, pageUrl, string.Join("|", headersList), ct);
+        }
+        catch { }
+    }
+
+    private void AddCapturedItem(string url, string mediaType, string pageTitle, string pageUrl, string headers, string contentType)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!_seenUrls.Add(url)) return;
+            _items.Insert(0, new SniffedMediaItem
+            {
+                Url = url,
+                MediaType = mediaType,
+                PageTitle = pageTitle,
+                PageUrl = pageUrl,
+                Headers = headers,
+                ContentType = contentType
+            });
+            TxtSniffCount.Text = $"已捕获媒体流 ({_items.Count})";
+        });
+    }
+
+    private static bool IsTargetMediaUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url) || !url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            return false;
+        string clean = url.Split('?')[0].ToLowerInvariant();
+        return url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase)
+            || url.Contains(".mpd", StringComparison.OrdinalIgnoreCase)
+            || clean.EndsWith(".mp4")
+            || clean.EndsWith(".flv")
+            || clean.EndsWith(".mkv")
+            || clean.EndsWith(".webm")
+            || clean.EndsWith(".m4a")
+            || clean.EndsWith(".mp3");
+    }
+
+    public async Task<string> ExportCookiesAsync()
+    {
+        if (!_initialized || WebView.CoreWebView2 == null) return "";
+        try
+        {
+            var cookies = await WebView.CoreWebView2.CookieManager.GetCookiesAsync("");
+            if (cookies == null || cookies.Count == 0) return "";
+            string path = Path.Combine(AppPaths.ConfigDir, "webview_cookies.txt");
+            var lines = new List<string> { "# Netscape HTTP Cookie File" };
+            foreach (var c in cookies)
+            {
+                string domain = c.Domain.StartsWith('.') ? c.Domain : "." + c.Domain;
+                long exp = c.IsSession ? 0 : new DateTimeOffset(c.Expires).ToUnixTimeSeconds();
+                lines.Add($"{domain}\tTRUE\t{c.Path}\t{(c.IsSecure ? "TRUE" : "FALSE")}\t{exp}\t{c.Name}\t{c.Value}");
+            }
+            File.WriteAllLines(path, lines);
+            return path;
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private void NavigateToInput()
+    {
+        if (!_initialized || WebView.CoreWebView2 == null) return;
+        string url = TxtUrl.Text.Trim();
+        if (string.IsNullOrWhiteSpace(url)) return;
+        if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            url = "https://" + url;
+        }
+        WebView.CoreWebView2.Navigate(url);
+    }
+
+    private void TxtUrl_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter) NavigateToInput();
+    }
+
+    private void BtnGo_Click(object sender, RoutedEventArgs e) => NavigateToInput();
+
+    private void BtnBack_Click(object sender, RoutedEventArgs e)
+    {
+        if (_initialized && WebView.CanGoBack) WebView.GoBack();
+    }
+
+    private void BtnForward_Click(object sender, RoutedEventArgs e)
+    {
+        if (_initialized && WebView.CanGoForward) WebView.GoForward();
+    }
+
+    private void BtnRefresh_Click(object sender, RoutedEventArgs e)
+    {
+        if (_initialized) WebView.Reload();
+    }
+
+    private void BtnClear_Click(object sender, RoutedEventArgs e)
+    {
+        _items.Clear();
+        _seenUrls.Clear();
+        TxtSniffCount.Text = "已捕获媒体流 (0)";
+    }
+
+    private void BtnCopyUrl_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.Tag is SniffedMediaItem item)
+        {
+            try { Clipboard.SetText(item.Url); } catch { }
+        }
+    }
+
+    private void BtnProbeDownload_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.Tag is SniffedMediaItem item)
+            DownloadRequested?.Invoke(item, false);
+    }
+
+    private void BtnDirectDownload_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.Tag is SniffedMediaItem item)
+            DownloadRequested?.Invoke(item, true);
+    }
+}

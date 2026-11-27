@@ -1,0 +1,152 @@
+<ui:FluentWindow x:Class="KTM3u8DL.Views.NewTaskWindow"
+                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+                 Title="新建下载任务"
+                 Width="680"
+                 Height="560"
+                 MinWidth="600"
+                 MinHeight="480"
+                 WindowStartupLocation="CenterOwner"
+                 ExtendsContentIntoTitleBar="True"
+                 WindowBackdropType="Mica">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <ui:TitleBar Grid.Row="0" Title="新建下载任务" ShowMaximize="False" ShowMinimize="False" />
+
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="20,10,20,12">
+            <StackPanel>
+                <TextBlock Text="m3u8 / mpd 链接（支持多行批量，或使用「视频名称|链接」格式）"
+                           FontSize="12" Opacity="0.75" Margin="0,0,0,6" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ui:TextBox x:Name="TxtSource"
+                                Grid.Column="0"
+                                Height="96"
+                                AcceptsReturn="True"
+                                TextWrapping="Wrap"
+                                VerticalScrollBarVisibility="Auto"
+                                PlaceholderText="粘贴 m3u8 / mpd / mp4 直链或 B站/YouTube 等视频网页链接，一行一个"
+                                AllowDrop="True"
+                                PreviewDragOver="TxtSource_PreviewDragOver"
+                                Drop="TxtSource_Drop" />
+                    <StackPanel Grid.Column="1" Margin="10,0,0,0" Width="118">
+                        <ui:Button Content="选择文件"
+                                   Icon="{ui:SymbolIcon Document24}"
+                                   HorizontalAlignment="Stretch"
+                                   Margin="0,0,0,8"
+                                   Click="BtnPickFile_Click" />
+                        <ui:Button x:Name="BtnProbe"
+                                   Content="解析预览"
+                                   Icon="{ui:SymbolIcon Search24}"
+                                   Appearance="Info"
+                                   HorizontalAlignment="Stretch"
+                                   Click="BtnProbe_Click" />
+                    </StackPanel>
+                </Grid>
+
+                <!-- 预解析结果面板 -->
+                <ui:Card x:Name="ProbePanel" Margin="0,12,0,0" Visibility="Collapsed" Padding="14">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="TxtProbeSummary" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" />
+                            <ui:Badge x:Name="BadgeEncrypt" Grid.Column="1" Appearance="Secondary" Content="未加密" />
+                        </Grid>
+
+                        <Grid x:Name="VariantRow" Visibility="Collapsed" Margin="0,4,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="86" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="清晰度轨道" VerticalAlignment="Center" Opacity="0.75" FontSize="12" />
+                            <ComboBox x:Name="CmbVariants" Grid.Column="1" DisplayMemberPath="DisplayLabel" />
+                        </Grid>
+
+                        <Grid x:Name="AudioRow" Visibility="Collapsed" Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="86" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="音频轨道" VerticalAlignment="Center" Opacity="0.75" FontSize="12" />
+                            <ComboBox x:Name="CmbAudioTracks" Grid.Column="1" DisplayMemberPath="DisplayLabel" />
+                        </Grid>
+
+                        <Grid x:Name="SubRow" Visibility="Collapsed" Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="86" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="字幕轨道" VerticalAlignment="Center" Opacity="0.75" FontSize="12" />
+                            <ComboBox x:Name="CmbSubTracks" Grid.Column="1" DisplayMemberPath="DisplayLabel" />
+                        </Grid>
+                    </StackPanel>
+                </ui:Card>
+
+                <!-- 自定义文件名 -->
+                <TextBlock Text="保存文件名（可选，单条任务时生效；留空则自动识别）"
+                           FontSize="12" Opacity="0.75" Margin="0,14,0,6" />
+                <ui:TextBox x:Name="TxtCustomName" PlaceholderText="例如：27考研内科强化第01讲（留空自动命名）" />
+
+                <!-- 输出目录 -->
+                <TextBlock Text="输出目录" FontSize="12" Opacity="0.75" Margin="0,12,0,6" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ui:TextBox x:Name="TxtWorkDir" Grid.Column="0" />
+                    <ui:Button Grid.Column="1"
+                               Content="浏览..."
+                               Icon="{ui:SymbolIcon Folder24}"
+                               Margin="8,0,0,0"
+                               Click="BtnBrowseDir_Click" />
+                </Grid>
+
+                <!-- 折叠高级覆盖选项 -->
+                <Expander Header="本次任务高级选项（请求头 / 代理 / 合并方式）" Margin="0,14,0,0">
+                    <StackPanel Margin="0,8,0,0">
+                        <TextBlock Text="自定义请求头（Headers）" FontSize="12" Opacity="0.75" Margin="0,0,0,4" />
+                        <ui:TextBox x:Name="TxtHeaders" PlaceholderText="例如：Referer: https://example.com|User-Agent: Mozilla/5.0..." Margin="0,0,0,10" />
+
+                        <TextBlock Text="代理地址（Proxy）" FontSize="12" Opacity="0.75" Margin="0,0,0,4" />
+                        <ui:TextBox x:Name="TxtProxy" PlaceholderText="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:7891" Margin="0,0,0,10" />
+
+                        <WrapPanel>
+                            <CheckBox x:Name="ChkUseBrowserCookies" Content="附带内置浏览器 Cookie（yt-dlp 登录站）" Margin="0,0,16,6" />
+                            <CheckBox x:Name="ChkBinaryMerge" Content="二进制合并" Margin="0,0,16,6" />
+                            <CheckBox x:Name="ChkAudioOnly" Content="仅提取音频" Margin="0,0,16,6" />
+                            <CheckBox x:Name="ChkFastStart" Content="MP4 faststart" Margin="0,0,16,6" />
+                            <CheckBox x:Name="ChkDelTemp" Content="完成后删除分片" Margin="0,0,16,6" />
+                        </WrapPanel>
+                    </StackPanel>
+                </Expander>
+            </StackPanel>
+        </ScrollViewer>
+
+        <Border Grid.Row="2" Padding="20,12" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+            <Grid>
+                <TextBlock x:Name="TxtHint" Text="提示：多条链接每行一条，支持拖拽文件" VerticalAlignment="Center" Opacity="0.65" FontSize="12" />
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <ui:Button Content="取消" Margin="0,0,10,0" Width="90" Click="BtnCancel_Click" />
+                    <ui:Button Content="加入队列"
+                               Appearance="Primary"
+                               Icon="{ui:SymbolIcon ArrowDownload24}"
+                               Width="120"
+                               Click="BtnSubmit_Click" />
+                </StackPanel>
+            </Grid>
+        </Border>
+    </Grid>
+</ui:FluentWindow>

@@ -1,0 +1,765 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Threading;
+using KTM3u8DL.Models;
+using KTM3u8DL.Services;
+using KTM3u8DL.Views;
+using KTM3u8Downloader;
+using Microsoft.Win32;
+using Wpf.Ui.Appearance;
+using Wpf.Ui.Controls;
+
+namespace KTM3u8DL;
+
+public partial class MainWindow : FluentWindow
+{
+    private readonly DownloadQueueService _queue = new();
+    private readonly ObservableCollection<DownloadTaskItem> _tasks = new();
+    private readonly ICollectionView _tasksView;
+    private readonly DispatcherTimer _timer;
+    private AppSettings _settings;
+    private string _currentFilter = "All"; // All, Active, Done, Settings
+
+    public MainWindow()
+    {
+        InitializeComponent();
+
+        _settings = AppSettings.Load();
+        ApplyTheme(_settings.ThemeMode);
+        LoadSettingsToUi();
+        RefreshYtdlpStatus();
+
+        foreach (var item in TaskHistoryService.Load())
+            _tasks.Add(item);
+
+        _tasksView = CollectionViewSource.GetDefaultView(_tasks);
+        _tasksView.Filter = FilterTask;
+        TaskList.ItemsSource = _tasksView;
+
+        _queue.Changed += OnQueueChanged;
+        _queue.Line += OnQueueLine;
+        _queue.Progress += OnCoreProgress;
+        _queue.Finished += OnTaskFinished;
+        SnifferPanel.DownloadRequested += OnSnifferDownloadRequested;
+
+        _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        _timer.Tick += Timer_Tick;
+        _timer.Start();
+
+        UpdateSummary();
+    }
+
+    private void ApplyTheme(string mode)
+    {
+        var theme = mode == "Dark" ? ApplicationTheme.Dark : ApplicationTheme.Light;
+        ApplicationThemeManager.Apply(theme, WindowBackdropType.Mica, true);
+        BtnThemeToggle.Icon = new SymbolIcon(mode == "Dark" ? SymbolRegular.WeatherSunny24 : SymbolRegular.WeatherMoon24);
+    }
+
+    private void BtnThemeToggle_Click(object sender, RoutedEventArgs e)
+    {
+        _settings.ThemeMode = _settings.ThemeMode == "Dark" ? "Light" : "Dark";
+        ApplyTheme(_settings.ThemeMode);
+        _settings.Save();
+    }
+
+    private bool FilterTask(object obj)
+    {
+        if (obj is not DownloadTaskItem t) return false;
+
+        bool tabMatch = _currentFilter switch
+        {
+            "Active" => !t.IsFinished,
+            "Done" => t.IsFinished,
+            _ => true
+        };
+        if (!tabMatch) return false;
+
+        string q = TxtSearch?.Text?.Trim() ?? "";
+        if (string.IsNullOrEmpty(q)) return true;
+
+        return t.DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || t.Source.Contains(q, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async void Nav_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Wpf.Ui.Controls.Button btn || btn.Tag is not string tag) return;
+        _currentFilter = tag;
+
+        NavAll.Appearance = tag == "All" ? ControlAppearance.Secondary : ControlAppearance.Transparent;
+        NavActive.Appearance = tag == "Active" ? ControlAppearance.Secondary : ControlAppearance.Transparent;
+        NavDone.Appearance = tag == "Done" ? ControlAppearance.Secondary : ControlAppearance.Transparent;
+        NavSniffer.Appearance = tag == "Sniffer" ? ControlAppearance.Secondary : ControlAppearance.Transparent;
+        NavSettings.Appearance = tag == "Settings" ? ControlAppearance.Secondary : ControlAppearance.Transparent;
+
+        TasksView.Visibility = Visibility.Collapsed;
+        SnifferPanel.Visibility = Visibility.Collapsed;
+        SettingsView.Visibility = Visibility.Collapsed;
+
+        if (tag == "Settings")
+        {
+            SettingsView.Visibility = Visibility.Visible;
+        }
+        else if (tag == "Sniffer")
+        {
+            SnifferPanel.Visibility = Visibility.Visible;
+            await SnifferPanel.EnsureInitializedAsync();
+        }
+        else
+        {
+            TasksView.Visibility = Visibility.Visible;
+            _tasksView.Refresh();
+        }
+    }
+
+    private void TxtSearch_TextChanged(object sender, TextChangedEventArgs e) => _tasksView?.Refresh();
+
+    private void BtnNewTask_Click(object sender, RoutedEventArgs e) => OpenNewTaskDialog();
+
+    private async void OpenNewTaskDialog(string initialUrl = "", string initialName = "", string initialHeaders = "")
+    {
+        string cookiePath = await SnifferPanel.ExportCookiesAsync();
+        var dlg = new NewTaskWindow(_settings, initialUrl, initialName, initialHeaders, cookiePath) { Owner = this };
+        if (dlg.ShowDialog() == true)
+        {
+            foreach (var t in dlg.CreatedTasks)
+            {
+                _tasks.Insert(0, t);
+                _queue.Enqueue(t);
+            }
+            TaskHistoryService.Save(_tasks);
+            UpdateSummary();
+        }
+    }
+
+    private async void OnSnifferDownloadRequested(SniffedMediaItem item, bool directEnqueue)
+    {
+        string headers = string.IsNullOrWhiteSpace(item.Headers) ? _settings.Headers : item.Headers;
+        string cookiePath = await SnifferPanel.ExportCookiesAsync();
+        if (!directEnqueue)
+        {
+            OpenNewTaskDialog(item.Url, item.PageTitle, headers);
+            return;
+        }
+
+        var options = new TaskOptions
+        {
+            WorkDir = _settings.WorkDir,
+            Headers = headers,
+            Proxy = _settings.Proxy,
+            MaxThreads = int.TryParse(_settings.MaxThreads, out int mx) ? Math.Max(1, mx) : 32,
+            MinThreads = int.TryParse(_settings.MinThreads, out int mn) ? Math.Max(1, mn) : 16,
+            RetryCount = int.TryParse(_settings.RetryCount, out int rt) ? Math.Max(0, rt) : 15,
+            TimeoutSeconds = int.TryParse(_settings.TimeOut, out int to) ? Math.Max(1, to) : 10,
+            Concurrency = Math.Clamp(_settings.Concurrency, 1, 8),
+            BinaryMerge = _settings.BinaryMerge,
+            NoMerge = _settings.NoMerge,
+            DeleteTemp = _settings.DeleteTemp,
+            NoProxy = _settings.NoProxy,
+            AudioOnly = _settings.AudioOnly,
+            ParseOnly = _settings.ParseOnly,
+            FastStart = _settings.FastStart,
+            DisableDate = _settings.DisableDate,
+            DisableCheck = _settings.DisableCheck,
+            AutoSalvage = _settings.AutoSalvage,
+            CookieFile = cookiePath,
+            GapPolicy = _settings.GapPolicy switch
+            {
+                "Conservative" => GapPolicy.Conservative,
+                "ReportOnly" => GapPolicy.ReportOnly,
+                _ => GapPolicy.SkipGaps
+            }
+        };
+
+        var task = Services.TaskFactory.Create(item.Url, options, item.PageTitle);
+        task.Message = "来自网页嗅探（已附带请求头）";
+        _tasks.Insert(0, task);
+        _queue.Enqueue(task);
+        TaskHistoryService.Save(_tasks);
+        UpdateSummary();
+        AppendGlobalLog($"[{task.Id}] >>> 从网页嗅探入队：{task.DisplayName}");
+    }
+
+    private void Window_PreviewDragOver(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent(DataFormats.FileDrop) || e.Data.GetDataPresent(DataFormats.Text))
+        {
+            e.Effects = DragDropEffects.Copy;
+            e.Handled = true;
+        }
+    }
+
+    private void Window_Drop(object sender, DragEventArgs e)
+    {
+        string initial = "";
+        if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
+            initial = string.Join(Environment.NewLine, files);
+        else if (e.Data.GetData(DataFormats.Text) is string text && !string.IsNullOrWhiteSpace(text))
+            initial = text;
+
+        if (!string.IsNullOrWhiteSpace(initial))
+            OpenNewTaskDialog(initial);
+    }
+
+    private void CmbConcurrent_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (CmbConcurrent.SelectedItem is ComboBoxItem item && int.TryParse(item.Content?.ToString(), out int c))
+        {
+            _queue.MaxConcurrent = c;
+            if (_settings != null)
+            {
+                _settings.Concurrency = c;
+                _settings.Save();
+            }
+            UpdateSummary();
+        }
+    }
+
+    private void BtnOpenWorkDir_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string dir = string.IsNullOrWhiteSpace(_settings.WorkDir) ? AppPaths.DefaultDownloadsDir : _settings.WorkDir;
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            Process.Start("explorer.exe", dir);
+        }
+        catch
+        {
+            System.Windows.MessageBox.Show("打开输出目录失败。", "提示");
+        }
+    }
+
+    private void BtnClearFinished_Click(object sender, RoutedEventArgs e)
+    {
+        var toRemove = _tasks.Where(t => t.IsFinished && !_queue.IsRunning(t)).ToList();
+        foreach (var t in toRemove) _tasks.Remove(t);
+        TaskHistoryService.Save(_tasks);
+        UpdateSummary();
+    }
+
+    private void BtnStopAll_Click(object sender, RoutedEventArgs e) => _queue.StopAll();
+
+    /// <summary>
+    /// 新增：立即手动兜底合并（不需要等重试次数跑满再合并）。
+    /// 如果任务仍在运行/重试中，先停止下载，随后自动无缝衔接执行兜底合并。
+    /// </summary>
+    private async void BtnTaskSalvage_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
+        if (task.Merging) return;
+
+        if (task.Status == "成功" &&
+            System.Windows.MessageBox.Show("该任务已成功完成，确定要重新执行一次兜底合并吗？", "确认",
+                System.Windows.MessageBoxButton.YesNo, System.Windows.MessageBoxImage.Question) != System.Windows.MessageBoxResult.Yes)
+            return;
+
+        if (_queue.IsRunning(task))
+        {
+            task.ImmediateSalvageRequested = true;
+            task.Message = "正在停止下载并准备立即兜底合并...";
+            AppendGlobalLog($"[{task.Id}] >>> 用户请求立即兜底合并，正在停止当前下载...");
+            _queue.Stop(task);
+            return;
+        }
+
+        if (!File.Exists(Path.Combine(task.TaskDir, "meta.json")))
+        {
+            System.Windows.MessageBox.Show("找不到 meta.json（分片清单），任务可能尚未完成解析，无法合并。", "提示");
+            return;
+        }
+
+        await RunSalvageAsync(task, manual: true);
+    }
+
+    private void BtnTaskStop_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
+        if (_queue.RemovePending(task))
+        {
+            task.Message = "已从排队中移除";
+            AppendGlobalLog($"[{task.Id}] 已从队列移除（尚未启动）");
+        }
+        else
+        {
+            _queue.Stop(task);
+        }
+        TaskHistoryService.Save(_tasks);
+        UpdateSummary();
+    }
+
+    private void BtnTaskRetry_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
+        if (!task.IsFinished) return;
+
+        _tasks.Remove(task);
+        var next = Services.TaskFactory.Create(task.Source, task.Options, task.Name);
+        next.ResolutionTag = task.ResolutionTag;
+        next.DurationText = task.DurationText;
+        next.Message = "重新入队";
+        _tasks.Insert(0, next);
+        _queue.Enqueue(next);
+        TaskHistoryService.Save(_tasks);
+    }
+
+    private void BtnTaskPlay_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
+        if (!task.CanOpenOutput) return;
+        try
+        {
+            Process.Start(new ProcessStartInfo(task.OutputFilePath) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show("无法打开视频文件：" + ex.Message, "提示");
+        }
+    }
+
+    private void BtnTaskLocate_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
+        if (task.CanOpenOutput)
+        {
+            Process.Start("explorer.exe", $"/select,\"{task.OutputFilePath}\"");
+            return;
+        }
+        string dir = Directory.Exists(task.TaskDir) ? task.TaskDir : task.WorkDir;
+        if (Directory.Exists(dir)) Process.Start("explorer.exe", dir);
+        else System.Windows.MessageBox.Show("目录尚未创建。", "提示");
+    }
+
+    private void BtnTaskLog_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
+        var win = new Window
+        {
+            Title = $"任务 #{task.Id} 日志 - {task.DisplayName}",
+            Width = 860,
+            Height = 560,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = this,
+            Content = new System.Windows.Controls.TextBox
+            {
+                IsReadOnly = true,
+                FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                FontSize = 12,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Text = string.Join(Environment.NewLine, task.Logs),
+                Padding = new Thickness(12)
+            }
+        };
+        win.ShowDialog();
+    }
+
+    private void BtnTaskRemove_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
+        if (!task.IsFinished || _queue.IsRunning(task)) return;
+        _tasks.Remove(task);
+        TaskHistoryService.Save(_tasks);
+        UpdateSummary();
+    }
+
+    private void TaskList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (TaskList.SelectedItem is DownloadTaskItem t)
+            TxtLogTarget.Text = $"当前选中：#{t.Id} {t.DisplayName}";
+        else
+            TxtLogTarget.Text = "全局日志";
+    }
+
+    private void BtnClearLog_Click(object sender, RoutedEventArgs e) => TxtGlobalLog.Clear();
+
+    private void OnQueueChanged(DownloadTaskItem task)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action<DownloadTaskItem>(OnQueueChanged), task);
+            return;
+        }
+        _tasksView.Refresh();
+        UpdateSummary();
+    }
+
+    private void OnQueueLine(DownloadTaskItem task, string line, bool isError)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action<DownloadTaskItem, string, bool>(OnQueueLine), task, line, isError);
+            return;
+        }
+
+        if (line.Contains("下载失败")) task.Failed = true;
+
+        task.Logs.Add((isError ? "[ERR] " : "") + line);
+        if (task.Logs.Count > 800) task.Logs.RemoveAt(0);
+        AppendGlobalLog($"[{task.Id}] {line}");
+
+        if (line.Contains("写出meta.json")) LoadExpected(task);
+        if (line.Contains("开始解析")) task.Status = "解析中";
+        else if (line.Contains("开始下载文件")) task.Status = "下载中";
+        else if (line.Contains("开始合并分片")) task.Status = "合并中";
+    }
+
+    private void OnCoreProgress(DownloadTaskItem task, CoreProgress p)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action<DownloadTaskItem, CoreProgress>(OnCoreProgress), task, p);
+            return;
+        }
+
+        if (task.Status == "启动中") task.Status = "下载中";
+
+        if (p.BytesDownloaded > 0)
+        {
+            task.EngineType = "DirectHttp";
+            string doneStr = M3u8Core.FormatFileSize(p.BytesDownloaded);
+            string totalStr = p.TotalBytes > 0 ? M3u8Core.FormatFileSize(p.TotalBytes) : "未知";
+            task.ProgressTextOverride = $"{doneStr} / {totalStr}";
+            task.ProgressPercent = Math.Clamp(p.Percent, 0, 100);
+        }
+        else
+        {
+            if (p.Total > 0) task.Expected = p.Total;
+            if (p.Downloaded > 0) task.Done = p.Downloaded;
+            if (task.Expected > 0)
+                task.ProgressPercent = Math.Clamp(task.Done * 100.0 / task.Expected, 0, 100);
+            else if (p.Percent > 0)
+                task.ProgressPercent = Math.Clamp(p.Percent, 0, 100);
+        }
+
+        if (!string.IsNullOrWhiteSpace(p.Speed))
+            task.Speed = p.Speed;
+    }
+
+    private async Task OnTaskFinished(DownloadTaskItem task, int code)
+    {
+        await Dispatcher.InvokeAsync(async () =>
+        {
+            if (task.ImmediateSalvageRequested)
+            {
+                task.ImmediateSalvageRequested = false;
+                if (File.Exists(Path.Combine(task.TaskDir, "meta.json")))
+                {
+                    await RunSalvageAsync(task, manual: true);
+                    return;
+                }
+                task.Status = "已停止";
+                task.Message = "尚未解析出分片清单，无法兜底合并";
+                TaskHistoryService.Save(_tasks);
+                return;
+            }
+
+            if (task.Cancelled)
+            {
+                task.Status = "已停止";
+                task.Speed = "";
+                task.Message = "已停止，已下分片保留在任务目录（可随时点击兜底合并）";
+                AppendGlobalLog($"[{task.Id}] >>> 已停止，片段保留在 {task.TaskDir}");
+                TaskHistoryService.Save(_tasks);
+                UpdateSummary();
+                return;
+            }
+
+            var lastRes = task.Core.LastResult;
+            if (!string.IsNullOrWhiteSpace(lastRes?.EngineUsed))
+                task.EngineType = lastRes.EngineUsed;
+
+            if (code != 0 || task.Failed)
+            {
+                task.Status = "失败";
+                task.Speed = "";
+                task.Message = !string.IsNullOrWhiteSpace(lastRes?.Message)
+                    ? lastRes.Message
+                    : $"退出码 {code}，片段目录: {task.TaskDir}";
+                AppendGlobalLog($"[{task.Id}] >>> 下载失败，退出码 {code}");
+
+                if (task.EngineType == "HlsDash" && task.Options.AutoSalvage && File.Exists(Path.Combine(task.TaskDir, "meta.json")))
+                {
+                    await RunSalvageAsync(task, manual: false);
+                }
+                else
+                {
+                    TaskHistoryService.Save(_tasks);
+                    UpdateSummary();
+                }
+                return;
+            }
+
+            task.Status = "成功";
+            task.Speed = "";
+            task.ProgressPercent = 100;
+            if (task.Expected > 0) task.Done = task.Expected;
+            task.OutputFilePath = !string.IsNullOrWhiteSpace(lastRes?.OutputPath)
+                ? lastRes.OutputPath
+                : FindMergedOutput(task.WorkDir, task.SaveName);
+            task.Message = string.IsNullOrEmpty(task.OutputFilePath) ? "下载完成" : $"已保存至 {Path.GetFileName(task.OutputFilePath)}";
+            AppendGlobalLog($"[{task.Id}] >>> 下载完成");
+
+            TaskHistoryService.Save(_tasks);
+            UpdateSummary();
+        });
+    }
+
+    private async Task RunSalvageAsync(DownloadTaskItem task, bool manual)
+    {
+        if (task.Merging) return;
+        task.Merging = true;
+        string tag = manual ? "手动兜底合并" : "自动兜底合并";
+
+        try
+        {
+            task.Status = manual ? "手动合并中" : "兜底合并中";
+            task.Speed = "";
+            AppendGlobalLog($"[{task.Id}] >>> 开始{tag}（跳过缺失片段）...");
+
+            var req = new SalvageRequest
+            {
+                TaskDir = task.TaskDir,
+                WorkDir = task.WorkDir,
+                SaveName = task.SaveName,
+                ExeDir = AppContext.BaseDirectory,
+                Headers = task.Options.Headers,
+                Proxy = task.Options.Proxy,
+                TimeoutSeconds = task.Options.TimeoutSeconds,
+                BinaryMerge = task.Options.BinaryMerge,
+                Policy = task.Options.GapPolicy,
+                Progress = msg => Dispatcher.BeginInvoke(() => AppendGlobalLog($"[{task.Id}] >>> {msg}"))
+            };
+
+            var result = await Task.Run(() => M3u8Core.Salvage(req));
+
+            if (result.Success)
+            {
+                task.Status = result.ReportOnly ? "已检查缺口" : "部分完成";
+                if (!result.ReportOnly && !string.IsNullOrEmpty(result.OutputPath))
+                {
+                    task.OutputFilePath = result.OutputPath;
+                    task.Message = $"已合并 {result.ActualDuration:0}s（缺 {result.MissingIndices.Count} 片）→ {Path.GetFileName(result.OutputPath)}";
+                }
+                else
+                {
+                    task.Message = result.Message;
+                }
+            }
+            else
+            {
+                task.Status = "兜底失败";
+                task.Message = result.Message;
+            }
+            AppendGlobalLog($"[{task.Id}] >>> {task.Message}");
+        }
+        catch (Exception ex)
+        {
+            task.Status = "兜底失败";
+            task.Message = ex.Message;
+            AppendGlobalLog($"[{task.Id}] >>> {tag}异常: {ex.Message}");
+        }
+        finally
+        {
+            task.Merging = false;
+            TaskHistoryService.Save(_tasks);
+            UpdateSummary();
+        }
+    }
+
+    private static string FindMergedOutput(string workDir, string saveName)
+    {
+        try
+        {
+            if (!Directory.Exists(workDir)) return "";
+            string[] exts = { ".mp4", ".mkv", ".ts", ".m4a", ".aac" };
+            foreach (var ext in exts)
+            {
+                string candidate = Path.Combine(workDir, saveName + ext);
+                if (File.Exists(candidate)) return candidate;
+            }
+        }
+        catch { }
+        return "";
+    }
+
+    private void LoadExpected(DownloadTaskItem task)
+    {
+        string meta = Path.Combine(task.TaskDir, "meta.json");
+        if (!File.Exists(meta)) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(meta));
+            if (doc.RootElement.TryGetProperty("m3u8Info", out var info))
+            {
+                if (info.TryGetProperty("count", out var count))
+                    task.Expected = count.GetInt32();
+                if (info.TryGetProperty("totalDuration", out var dur) && string.IsNullOrEmpty(task.DurationText))
+                {
+                    double sec = dur.GetDouble();
+                    if (sec > 0) task.DurationText = TimeSpan.FromSeconds(sec).ToString(@"hh\:mm\:ss");
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void Timer_Tick(object sender, EventArgs e)
+    {
+        foreach (var task in _queue.RunningTasks())
+        {
+            if (task.Expected <= 0) LoadExpected(task);
+        }
+        UpdateSummary();
+    }
+
+    private void AppendGlobalLog(string line)
+    {
+        TxtGlobalLog.AppendText(line + Environment.NewLine);
+        if (TxtGlobalLog.Text.Length > 80000)
+            TxtGlobalLog.Text = TxtGlobalLog.Text[^40000..];
+        TxtGlobalLog.ScrollToEnd();
+    }
+
+    private void UpdateSummary()
+    {
+        var running = _queue.RunningTasks();
+        int done = _tasks.Count(t => t.Status is "成功" or "部分完成");
+        int bad = _tasks.Count(t => t.Status is "失败" or "兜底失败");
+        TxtStatusLeft.Text = $"下载中 {running.Length} · 排队 {_queue.PendingCount()} · 总任务 {_tasks.Count}";
+        TxtStatusRight.Text = $"已完成 {done} · 失败 {bad} · 最大并发 {_queue.MaxConcurrent}";
+    }
+
+    private void LoadSettingsToUi()
+    {
+        SetWorkDir.Text = _settings.WorkDir;
+        SetMaxThreads.Text = _settings.MaxThreads;
+        SetMinThreads.Text = _settings.MinThreads;
+        SetRetry.Text = _settings.RetryCount;
+        SetTimeout.Text = _settings.TimeOut;
+        SetProxy.Text = _settings.Proxy;
+        SetHeaders.Text = _settings.Headers;
+
+        SetAutoSalvage.IsChecked = _settings.AutoSalvage;
+        SetBinaryMerge.IsChecked = _settings.BinaryMerge;
+        SetNoMerge.IsChecked = _settings.NoMerge;
+        SetDelTemp.IsChecked = _settings.DeleteTemp;
+        SetNoProxy.IsChecked = _settings.NoProxy;
+        SetAudioOnly.IsChecked = _settings.AudioOnly;
+        SetFastStart.IsChecked = _settings.FastStart;
+        SetDisableDate.IsChecked = _settings.DisableDate;
+        SetDisableCheck.IsChecked = _settings.DisableCheck;
+
+        SetGapPolicy.SelectedIndex = _settings.GapPolicy switch
+        {
+            "Conservative" => 1,
+            "ReportOnly" => 2,
+            _ => 0
+        };
+
+        _queue.MaxConcurrent = Math.Clamp(_settings.Concurrency, 1, 8);
+        foreach (ComboBoxItem item in CmbConcurrent.Items)
+        {
+            if (item.Content?.ToString() == _queue.MaxConcurrent.ToString())
+            {
+                CmbConcurrent.SelectedItem = item;
+                break;
+            }
+        }
+    }
+
+    private void BtnSetBrowseDir_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "选择默认输出目录" };
+        if (Directory.Exists(SetWorkDir.Text))
+            dlg.InitialDirectory = SetWorkDir.Text;
+        if (dlg.ShowDialog(this) == true)
+            SetWorkDir.Text = dlg.FolderName;
+    }
+
+    private void BtnSaveSettings_Click(object sender, RoutedEventArgs e)
+    {
+        _settings.WorkDir = SetWorkDir.Text.Trim();
+        _settings.MaxThreads = SetMaxThreads.Text.Trim();
+        _settings.MinThreads = SetMinThreads.Text.Trim();
+        _settings.RetryCount = SetRetry.Text.Trim();
+        _settings.TimeOut = SetTimeout.Text.Trim();
+        _settings.Proxy = SetProxy.Text.Trim();
+        _settings.Headers = SetHeaders.Text.Trim();
+
+        _settings.AutoSalvage = SetAutoSalvage.IsChecked == true;
+        _settings.BinaryMerge = SetBinaryMerge.IsChecked == true;
+        _settings.NoMerge = SetNoMerge.IsChecked == true;
+        _settings.DeleteTemp = SetDelTemp.IsChecked == true;
+        _settings.NoProxy = SetNoProxy.IsChecked == true;
+        _settings.AudioOnly = SetAudioOnly.IsChecked == true;
+        _settings.FastStart = SetFastStart.IsChecked == true;
+        _settings.DisableDate = SetDisableDate.IsChecked == true;
+        _settings.DisableCheck = SetDisableCheck.IsChecked == true;
+        _settings.GapPolicy = SetGapPolicy.SelectedIndex switch
+        {
+            1 => "Conservative",
+            2 => "ReportOnly",
+            _ => "SkipGaps"
+        };
+
+        _settings.Save();
+        System.Windows.MessageBox.Show("全局设置已保存。", "提示", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+    }
+
+    private void RefreshYtdlpStatus()
+    {
+        Task.Run(() =>
+        {
+            string exe = KTM3u8Downloader.Engines.YtdlpEngine.FindYtdlpPath();
+            string ver = string.IsNullOrEmpty(exe) ? "" : KTM3u8Downloader.Engines.YtdlpEngine.GetVersion(exe);
+            Dispatcher.BeginInvoke(() =>
+            {
+                TxtYtdlpStatus.Text = string.IsNullOrEmpty(exe)
+                    ? "未安装（下载网站页面链接时需先下载）"
+                    : $"已就绪 · 版本 {(string.IsNullOrEmpty(ver) ? "未知" : ver)}";
+            });
+        });
+    }
+
+    private async void BtnDownloadYtdlp_Click(object sender, RoutedEventArgs e)
+    {
+        BtnDownloadYtdlp.IsEnabled = false;
+        BtnDownloadYtdlp.Content = "下载中...";
+        BarYtdlpDownload.Visibility = Visibility.Visible;
+        BarYtdlpDownload.Value = 0;
+
+        try
+        {
+            var prog = new Progress<double>(pct => BarYtdlpDownload.Value = pct);
+            await KTM3u8Downloader.Engines.YtdlpEngine.DownloadOrUpdateAsync(SetProxy.Text.Trim(), prog);
+            RefreshYtdlpStatus();
+            System.Windows.MessageBox.Show("yt-dlp 核心组件已下载/更新完成！", "成功", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show("下载 yt-dlp 失败（可尝试在上方填入代理地址后重试）：\n" + ex.Message, "失败", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+        }
+        finally
+        {
+            BtnDownloadYtdlp.IsEnabled = true;
+            BtnDownloadYtdlp.Content = "下载 / 更新 yt-dlp";
+            BarYtdlpDownload.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        _timer.Stop();
+        _queue.StopAll();
+        TaskHistoryService.Save(_tasks);
+        _settings.Save();
+        base.OnClosing(e);
+    }
+}

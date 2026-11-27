@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RootNamespace>KTM3u8Downloader</RootNamespace>
+    <AssemblyName>KTM3u8DL.Core</AssemblyName>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <ApplicationIcon>logo_3Iv_icon.ico</ApplicationIcon>
+    <!-- NU1605: NiL.JS 的 net46 依赖树在指定 RID 发布时会触发包降级误报 -->
+    <NoWarn>SYSLIB0014;SYSLIB0011;NU1701;NU1605;CS0618;CS0612;CA1416;CS8981;CS0168;CS0642;CS0219;CA2022</NoWarn>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <!-- 只带中英两种语言的卫星资源，省掉 zh-TW 等用不上的目录 -->
+    <SatelliteResourceLanguages>zh-CN;zh-Hans;en-US</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <!-- 依赖：使用 netstandard 兼容资产，已在 net9 下实测可解析 -->
+  <ItemGroup>
+    <PackageReference Include="BrotliSharpLib" Version="0.3.3" />
+    <PackageReference Include="CommandLineParser" Version="2.9.1" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="NiL.JS" Version="2.5.1428" />
+    <PackageReference Include="HttpToSocks5Proxy" Version="1.4.0" />
+    <PackageReference Include="TaskScheduler" Version="2.8.7" />
+    <PackageReference Include="UACHelper" Version="1.3.0.5" />
+  </ItemGroup>
+
+  <!-- resx 由 SDK 默认处理；原有的 Designer.cs 保持参与编译 -->
+  <ItemGroup>
+    <Compile Update="strings.Designer.cs">
+      <DependentUpon>strings.resx</DependentUpon>
+    </Compile>
+    <Compile Update="strings.en-US.Designer.cs">
+      <DependentUpon>strings.en-US.resx</DependentUpon>
+    </Compile>
+    <Compile Update="strings.zh-TW.Designer.cs">
+      <DependentUpon>strings.zh-TW.resx</DependentUpon>
+    </Compile>
+  </ItemGroup>
+
+  <!-- ffmpeg 随程序分发：Debug/Release 输出与发布目录都带上，避免手工塞 bin 导致 Release 丢失 -->
+  <ItemGroup>
+    <None Update="ffmpeg.exe">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
+</Project>

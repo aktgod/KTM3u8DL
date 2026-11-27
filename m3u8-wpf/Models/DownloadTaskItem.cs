@@ -1,0 +1,258 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization;
+using KTM3u8Downloader;
+
+namespace KTM3u8DL.Models;
+
+public sealed class TaskOptions
+{
+    public string WorkDir { get; set; } = "";
+    public string Headers { get; set; } = "";
+    public string Proxy { get; set; } = "";
+
+    public int MaxThreads { get; set; } = 32;
+    public int MinThreads { get; set; } = 16;
+    public int RetryCount { get; set; } = 15;
+    public int TimeoutSeconds { get; set; } = 10;
+    public int Concurrency { get; set; } = 2;
+
+    public bool BinaryMerge { get; set; }
+    public bool NoMerge { get; set; }
+    public bool DeleteTemp { get; set; }
+    public bool NoProxy { get; set; }
+    public bool AudioOnly { get; set; }
+    public bool ParseOnly { get; set; }
+    public bool FastStart { get; set; }
+    public bool DisableDate { get; set; }
+    public bool DisableCheck { get; set; }
+
+    public bool AutoSalvage { get; set; } = true;
+    public GapPolicy GapPolicy { get; set; } = GapPolicy.SkipGaps;
+    public string EngineMode { get; set; } = "Auto";
+    public string FormatId { get; set; } = "";
+    public string CookieFile { get; set; } = "";
+
+    public int PerTaskMaxThreads => Math.Max(2, MaxThreads / Math.Max(1, Concurrency));
+
+    public int PerTaskMinThreads
+    {
+        get
+        {
+            int max = PerTaskMaxThreads;
+            return Math.Clamp(MinThreads / Math.Max(1, Concurrency), 1, max);
+        }
+    }
+}
+
+public sealed class DownloadTaskItem : INotifyPropertyChanged
+{
+    private static int _nextId;
+
+    private string _status = "排队中";
+    private int _expected;
+    private int _done;
+    private double _progressPercent;
+    private string _speed = "";
+    private string _message = "";
+    private string _outputFilePath = "";
+    private bool _merging;
+    private string _resolutionTag = "";
+    private string _durationText = "";
+    private string _engineType = "HlsDash";
+    private string _progressTextOverride = "";
+
+    public event PropertyChangedEventHandler PropertyChanged;
+
+    public int Id { get; set; } = Interlocked.Increment(ref _nextId);
+    public string Source { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string SaveName { get; set; } = "";
+    public string TaskDir { get; set; } = "";
+    public string WorkDir { get; set; } = "";
+    public TaskOptions Options { get; set; } = new();
+    public DateTime AddedAt { get; set; } = DateTime.Now;
+
+    public string ResolutionTag
+    {
+        get => _resolutionTag;
+        set => SetField(ref _resolutionTag, value);
+    }
+
+    public string DurationText
+    {
+        get => _durationText;
+        set => SetField(ref _durationText, value);
+    }
+
+    public string EngineType
+    {
+        get => _engineType;
+        set
+        {
+            if (SetField(ref _engineType, value))
+                OnPropertyChanged(nameof(CanImmediateSalvage));
+        }
+    }
+
+    public string ProgressTextOverride
+    {
+        get => _progressTextOverride;
+        set
+        {
+            if (SetField(ref _progressTextOverride, value))
+                OnPropertyChanged(nameof(SegmentText));
+        }
+    }
+
+    public string Status
+    {
+        get => _status;
+        set
+        {
+            if (SetField(ref _status, value))
+            {
+                OnPropertyChanged(nameof(IsFinished));
+                OnPropertyChanged(nameof(IsActive));
+                OnPropertyChanged(nameof(IsSuccess));
+                OnPropertyChanged(nameof(CanImmediateSalvage));
+                OnPropertyChanged(nameof(CanOpenOutput));
+                OnPropertyChanged(nameof(IsIndeterminate));
+            }
+        }
+    }
+
+    public int Expected
+    {
+        get => _expected;
+        set
+        {
+            if (SetField(ref _expected, value))
+                OnPropertyChanged(nameof(SegmentText));
+        }
+    }
+
+    public int Done
+    {
+        get => _done;
+        set
+        {
+            if (SetField(ref _done, value))
+                OnPropertyChanged(nameof(SegmentText));
+        }
+    }
+
+    public double ProgressPercent
+    {
+        get => _progressPercent;
+        set => SetField(ref _progressPercent, value);
+    }
+
+    public string Speed
+    {
+        get => _speed;
+        set => SetField(ref _speed, value);
+    }
+
+    public string Message
+    {
+        get => _message;
+        set => SetField(ref _message, value);
+    }
+
+    public string OutputFilePath
+    {
+        get => _outputFilePath;
+        set
+        {
+            if (SetField(ref _outputFilePath, value))
+                OnPropertyChanged(nameof(CanOpenOutput));
+        }
+    }
+
+    public bool Merging
+    {
+        get => _merging;
+        set
+        {
+            if (SetField(ref _merging, value))
+                OnPropertyChanged(nameof(CanImmediateSalvage));
+        }
+    }
+
+    [JsonIgnore] public bool Failed { get; set; }
+    [JsonIgnore] public bool Cancelled { get; set; }
+    [JsonIgnore] public bool ImmediateSalvageRequested { get; set; }
+    [JsonIgnore] public Services.CoreRunner Core { get; } = new();
+    [JsonIgnore] public ObservableCollection<string> Logs { get; } = new();
+
+    public string DisplayName => string.IsNullOrWhiteSpace(Name) ? $"任务 {Id}" : Name;
+
+    public string SegmentText
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(ProgressTextOverride))
+                return ProgressTextOverride;
+            if (EngineType != "HlsDash")
+                return ProgressPercent > 0 ? $"{ProgressPercent:0.0}%" : "-";
+            return Expected > 0
+                ? $"{Math.Min(Done, Expected)} / {Expected} 片"
+                : (Done > 0 ? $"{Done} 片" : "-");
+        }
+    }
+
+    public bool IsFinished => Status is "成功" or "失败" or "已停止" or "部分完成" or "已检查缺口" or "兜底失败";
+
+    public bool IsActive => Status is "排队中" or "启动中" or "解析中" or "下载中" or "合并中" or "兜底合并中" or "手动合并中";
+
+    public bool IsSuccess => Status is "成功" or "部分完成";
+
+    public bool IsIndeterminate => Status is "解析中" or "合并中" or "兜底合并中" or "手动合并中" or "启动中";
+
+    /// <summary>
+    /// 支持在下载过程中（无需等重试跑满）或已停止/失败状态下直接点击"手动兜底合并"（仅 HLS/DASH 切片任务可用）。
+    /// </summary>
+    public bool CanImmediateSalvage => EngineType == "HlsDash" && !Merging && Status is "下载中" or "已停止" or "失败" or "部分完成" or "兜底失败" or "已检查缺口" or "成功";
+
+    public bool CanOpenOutput => !string.IsNullOrWhiteSpace(OutputFilePath) && File.Exists(OutputFilePath);
+
+    public static void SyncNextId(int maxId)
+    {
+        if (maxId > _nextId) _nextId = maxId;
+    }
+
+    private bool SetField<T>(ref T field, T value, [CallerMemberName] string name = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value)) return false;
+        field = value;
+        OnPropertyChanged(name);
+        return true;
+    }
+
+    private void OnPropertyChanged([CallerMemberName] string name = null)
+        => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+/// <summary>历史记录持久化快照。</summary>
+public sealed class TaskHistoryRecord
+{
+    public int Id { get; set; }
+    public string Source { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string SaveName { get; set; } = "";
+    public string TaskDir { get; set; } = "";
+    public string WorkDir { get; set; } = "";
+    public string Status { get; set; } = "";
+    public int Expected { get; set; }
+    public int Done { get; set; }
+    public double ProgressPercent { get; set; }
+    public string Message { get; set; } = "";
+    public string OutputFilePath { get; set; } = "";
+    public string ResolutionTag { get; set; } = "";
+    public string DurationText { get; set; } = "";
+    public DateTime AddedAt { get; set; }
+    public TaskOptions Options { get; set; } = new();
+}

@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AssemblyName>KTM3u8DL</AssemblyName>
+    <RootNamespace>KTM3u8DL</RootNamespace>
+
+    <!-- 发布元数据 -->
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyTitle>KT的m3u8下载器</AssemblyTitle>
+    <Product>KT的m3u8下载器</Product>
+    <Company>KT</Company>
+    <Copyright>Copyright © 2026 KT</Copyright>
+    <Version>2.0.0</Version>
+    <FileVersion>2.0.0.0</FileVersion>
+    <AssemblyVersion>2.0.0.0</AssemblyVersion>
+    <NoWarn>$(NoWarn);NU1605</NoWarn>
+    <SatelliteResourceLanguages>zh-CN;en-US</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="app.ico" />
+    <None Include="docs\**\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\m3u8-core\KTM3u8DL\KTM3u8DL.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+    <PackageReference Include="WPF-UI" Version="4.0.2" />
+  </ItemGroup>
+
+  <Target Name="RemoveBundledCliExe" AfterTargets="Build">
+    <Delete Files="$(OutputPath)KTM3u8DL.Core.exe" ContinueOnError="true" />
+  </Target>
+
+  <Target Name="CopyFfmpegForInProcess" AfterTargets="Build">
+    <Copy SourceFiles="..\m3u8-core\KTM3u8DL\ffmpeg.exe" DestinationFolder="$(OutputPath)" ContinueOnError="true" Condition="Exists('..\m3u8-core\KTM3u8DL\ffmpeg.exe') and !Exists('$(OutputPath)ffmpeg.exe')" />
+  </Target>
+
+  <Target Name="CopyFfmpegForPublish" AfterTargets="Publish">
+    <Copy SourceFiles="..\m3u8-core\KTM3u8DL\ffmpeg.exe" DestinationFolder="$(PublishDir)" ContinueOnError="true" Condition="Exists('..\m3u8-core\KTM3u8DL\ffmpeg.exe') and !Exists('$(PublishDir)ffmpeg.exe')" />
+  </Target>
+
+  <Target Name="CleanPublishOutput" AfterTargets="Publish">
+    <Delete Files="$(PublishDir)KTM3u8DL.Core.exe" ContinueOnError="true" />
+    <Delete Files="$(PublishDir)KTM3u8DL.pdb;$(PublishDir)KTM3u8DL.Core.pdb" ContinueOnError="true" />
+  </Target>
+
+</Project>

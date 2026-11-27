@@ -1,0 +1,30 @@
+# .NET / Visual Studio
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+PublishOutputs.*
+
+# Build & Portable Package Output
+_out/
+*.zip
+
+# Runtime, User Data & Secrets
+config/
+download/
+logs/
+error.log
+settings.json
+portable.flag
+yt-dlp.exe
+webview_cookies.txt
+tasks_history.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
