@@ -243,6 +243,7 @@
                                                     <StackPanel Grid.Column="0" Orientation="Horizontal">
                                                         <TextBlock Text="{Binding SegmentText}" FontSize="12" Opacity="0.7" Margin="0,0,12,0" />
                                                         <TextBlock Text="{Binding Speed}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource SystemAccentColorPrimaryBrush}" Margin="0,0,12,0" />
+                                                        <TextBlock Text="{Binding ThreadInfo}" FontSize="12" Opacity="0.75" Margin="0,0,12,0" Visibility="{Binding ThreadInfo, Converter={StaticResource NullToVis}}" />
                                                     </StackPanel>
                                                     <TextBlock Grid.Column="1"
                                                                Text="{Binding Message}"
@@ -264,15 +265,31 @@
                                                            Tag="{Binding}"
                                                            Click="BtnTaskSalvage_Click" />
 
+                                                <ui:Button Icon="{ui:SymbolIcon Play24}"
+                                                           Content="继续"
+                                                           ToolTip="从断点继续下载"
+                                                           Appearance="Primary"
+                                                           Margin="0,0,6,0"
+                                                           Visibility="{Binding CanResumeNow, Converter={StaticResource BoolToVis}}"
+                                                           Tag="{Binding}"
+                                                           Click="BtnTaskResume_Click" />
+
+                                                <ui:Button Icon="{ui:SymbolIcon Link24}"
+                                                           ToolTip="更新下载链接并继续续传（适合签名链接过期）"
+                                                           Margin="0,0,6,0"
+                                                           Visibility="{Binding CanUpdateUrlAndResume, Converter={StaticResource BoolToVis}}"
+                                                           Tag="{Binding}"
+                                                           Click="BtnTaskUpdateUrl_Click" />
+
                                                 <ui:Button Icon="{ui:SymbolIcon Stop24}"
-                                                           ToolTip="停止"
+                                                           ToolTip="暂停 / 停止（直链任务保留断点）"
                                                            Margin="0,0,6,0"
                                                            Visibility="{Binding IsActive, Converter={StaticResource BoolToVis}}"
                                                            Tag="{Binding}"
                                                            Click="BtnTaskStop_Click" />
 
                                                 <ui:Button Icon="{ui:SymbolIcon ArrowClockwise24}"
-                                                           ToolTip="重试（新建目录重新下载）"
+                                                           ToolTip="从头重新下载"
                                                            Margin="0,0,6,0"
                                                            Visibility="{Binding IsFinished, Converter={StaticResource BoolToVis}}"
                                                            Tag="{Binding}"
@@ -400,6 +417,57 @@
                                         <ui:TextBox x:Name="SetTimeout" />
                                     </StackPanel>
                                 </Grid>
+
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="12" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="12" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="12" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="直链线程 (1-32)" FontSize="12" Opacity="0.7" Margin="0,0,0,4" />
+                                        <ui:TextBox x:Name="SetDirectHttpConcurrency" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock Text="HLS 点播线程 (1-32)" FontSize="12" Opacity="0.7" Margin="0,0,0,4" />
+                                        <ui:TextBox x:Name="SetHlsVodConcurrency" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="4">
+                                        <TextBlock Text="yt-dlp 分片 -N (1-16)" FontSize="12" Opacity="0.7" Margin="0,0,0,4" />
+                                        <ui:TextBox x:Name="SetYtdlpFragments" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="6">
+                                        <TextBlock Text="全局请求上限 (1-64)" FontSize="12" Opacity="0.7" Margin="0,0,0,4" />
+                                        <ui:TextBox x:Name="SetGlobalMaxRequests" />
+                                    </StackPanel>
+                                </Grid>
+
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="12" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="12" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="单主机并发上限 (1-32)" FontSize="12" Opacity="0.7" Margin="0,0,0,4" />
+                                        <ui:TextBox x:Name="SetPerHostMaxRequests" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock Text="全局限速 (KB/s, 0不限)" FontSize="12" Opacity="0.7" Margin="0,0,0,4" />
+                                        <ui:TextBox x:Name="SetGlobalSpeedLimitKBps" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="4">
+                                        <TextBlock Text="yt-dlp 限速 (KB/s, 0不限)" FontSize="12" Opacity="0.7" Margin="0,0,0,4" />
+                                        <ui:TextBox x:Name="SetYtdlpSpeedLimitKBps" />
+                                    </StackPanel>
+                                </Grid>
+                                <TextBlock Text="提示：全局请求上限与全局限速覆盖 DirectHttp 与 HLS 点播（保存后即时生效）；yt-dlp 限速在下次启动任务时生效。" FontSize="11" Opacity="0.6" Margin="0,0,0,8" />
 
                                 <TextBlock Text="默认代理地址" FontSize="12" Opacity="0.7" Margin="0,4,0,4" />
                                 <ui:TextBox x:Name="SetProxy" PlaceholderText="http://127.0.0.1:7890 或 socks5://127.0.0.1:7891" Margin="0,0,0,10" />

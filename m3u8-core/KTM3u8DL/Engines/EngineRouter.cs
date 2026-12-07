@@ -1,8 +1,8 @@
 using System;
 using System.IO;
-using System.Linq;
-using System.Net.Http;
+using System.Collections.Generic;
 using System.Threading;
+using System.Text.RegularExpressions;
 
 namespace KTM3u8Downloader.Engines
 {
@@ -15,12 +15,27 @@ namespace KTM3u8Downloader.Engines
 
     internal static class EngineRouter
     {
-        private static readonly string[] DirectExtensions =
+        private static readonly HashSet<string> DirectExtensions = new(StringComparer.OrdinalIgnoreCase)
         {
-            ".mp4", ".flv", ".mkv", ".webm", ".mov", ".avi", ".ts", ".mp3", ".m4a", ".aac", ".wav", ".ogg"
+            ".mp4", ".flv", ".mkv", ".webm", ".mov", ".avi", ".ts", ".mp3", ".m4a", ".aac", ".wav", ".ogg",
+            ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst", ".iso", ".img", ".dmg", ".cab",
+            ".exe", ".msi", ".apk", ".deb", ".rpm", ".pkg", ".appimage",
+            ".safetensors", ".ckpt", ".gguf", ".pt", ".pth", ".onnx", ".bin", ".model", ".weights",
+            ".pkl", ".h5", ".parquet"
         };
+        private static readonly Regex ArchiveVolume = new(@"\.(?:part[0-9]+\.rar|[zr][0-9]{2})$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-        public static EngineKind Resolve(string input, CoreSettings settings)
+        internal static bool IsNumericVolume(string path)
+        {
+            string ext = Path.GetExtension(path);
+            return ext.Length == 4 && char.IsAsciiDigit(ext[1]) && char.IsAsciiDigit(ext[2]) &&
+                char.IsAsciiDigit(ext[3]) && ext != ".000";
+        }
+
+        internal static bool IsVolume(string path) => IsNumericVolume(path) || ArchiveVolume.IsMatch(path);
+
+        public static EngineKind Resolve(string input, CoreSettings settings, CancellationToken ct)
         {
             string mode = settings?.EngineMode ?? "Auto";
             if (mode.Equals("HlsDash", StringComparison.OrdinalIgnoreCase)) return EngineKind.HlsDash;
@@ -32,46 +47,33 @@ namespace KTM3u8Downloader.Engines
             string trimmed = input.Trim();
             if (File.Exists(trimmed)) return EngineKind.HlsDash;
 
-            if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https")
             {
-                string path = uri.AbsolutePath.ToLowerInvariant();
-                if (path.EndsWith(".m3u8") || path.EndsWith(".mpd") || path.Contains(".m3u8") || path.Contains(".mpd"))
+                string path = Uri.UnescapeDataString(uri.AbsolutePath);
+                string ext = Path.GetExtension(path);
+                if (ext.Equals(".m3u8", StringComparison.OrdinalIgnoreCase) ||
+                    ext.Equals(".mpd", StringComparison.OrdinalIgnoreCase))
                     return EngineKind.HlsDash;
 
-                if (DirectExtensions.Any(ext => path.EndsWith(ext)))
+                if (DirectExtensions.Contains(ext) || ArchiveVolume.IsMatch(path))
                     return EngineKind.DirectHttp;
 
-                if (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
-                {
-                    // 若未安装 yt-dlp，或动态 URL 响应本身是流媒体/视频直链，尝试通过轻量化 HEAD 探测 Content-Type
-                    string ct = TryPeekContentType(trimmed, settings);
-                    if (!string.IsNullOrEmpty(ct))
-                    {
-                        if (ct.Contains("mpegurl") || ct.Contains("dash+xml")) return EngineKind.HlsDash;
-                        if (ct.StartsWith("video/") || ct.StartsWith("audio/") || ct.Contains("octet-stream"))
-                            return EngineKind.DirectHttp;
-                    }
-                    return EngineKind.Ytdlp;
-                }
+                // Route a known resumable task through DirectHttp even when refreshed credentials are needed.
+                if (DirectHttpCheckpoint.Exists(settings.WorkDir, settings.TaskId))
+                    return EngineKind.DirectHttp;
+
+                bool numericVolume = IsNumericVolume(path);
+                var detected = DirectHttpEngine.PeekEngine(uri, settings, numericVolume, ct);
+                if (detected.HasValue)
+                    return detected.Value;
+                if (!numericVolume && (path.Contains(".m3u8", StringComparison.OrdinalIgnoreCase) ||
+                                       path.Contains(".mpd", StringComparison.OrdinalIgnoreCase)))
+                    return EngineKind.HlsDash;
+                return EngineKind.Ytdlp;
             }
 
             return EngineKind.HlsDash;
         }
 
-        private static string TryPeekContentType(string url, CoreSettings settings)
-        {
-            try
-            {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
-                using var client = DirectHttpEngine.CreateClient(settings ?? new CoreSettings(), 4);
-                using var req = new HttpRequestMessage(HttpMethod.Head, url);
-                using var resp = client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).GetAwaiter().GetResult();
-                return resp.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? "";
-            }
-            catch
-            {
-                return "";
-            }
-        }
     }
 }

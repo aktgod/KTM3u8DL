@@ -7,6 +7,7 @@ using KTM3u8Downloader.Engines;
 using KTM3u8Downloader.NetCore;
 
 [assembly: InternalsVisibleTo("M3u8Gui")]
+[assembly: InternalsVisibleTo("KTM3u8DL.Tests")]
 
 namespace KTM3u8Downloader
 {
@@ -22,6 +23,18 @@ namespace KTM3u8Downloader
 
         /// <summary>下载日志实时回调（文本, 级别 1普通/2错误/3警告）。全局日志流，多任务请用 CoreResult.Log 区分。</summary>
         public static event Action<string, int> OnLog;
+
+        public static void ConfigureSession(CoreSessionOptions options) => DownloadSession.Shared.Configure(options);
+
+        public static CoreSessionOptions GetSessionOptions() => DownloadSession.Shared.Snapshot();
+
+        /// <summary>删除已停止的直链任务的临时文件与检查点。</summary>
+        public static void CleanupDirectHttpState(string workDir, string taskId) =>
+            DirectHttpCheckpoint.Cleanup(workDir, taskId);
+
+        /// <summary>检查指定直链任务是否具有可验证的本地检查点。</summary>
+        public static bool HasDirectHttpCheckpoint(string workDir, string taskId) =>
+            DirectHttpCheckpoint.Exists(workDir, taskId);
 
         /// <summary>
         /// 以库模式执行一次下载。不触发 Environment.Exit / Console.ReadKey / UAC / 更新检查。
@@ -48,7 +61,7 @@ namespace KTM3u8Downloader
                 return new CoreResult { Success = false, ExitCode = -1, Settings = settings, Message = "输入为空", Canceled = cancellationToken.IsCancellationRequested, TaskId = taskId };
 
             // 多引擎路由：直链 HTTP 或网站主页链接（yt-dlp）直接交由对应引擎处理
-            var engine = EngineRouter.Resolve(input, settings);
+            var engine = EngineRouter.Resolve(input, settings, cancellationToken);
             if (engine == EngineKind.DirectHttp)
                 return DirectHttpEngine.Download(input, settings, saveName, progress, cancellationToken, logSink);
             if (engine == EngineKind.Ytdlp)
@@ -147,7 +160,7 @@ namespace KTM3u8Downloader
             }
 
             settings ??= CoreSettings.LoadDefault();
-            var engine = EngineRouter.Resolve(input, settings);
+            var engine = EngineRouter.Resolve(input, settings, cancellationToken);
             if (engine == EngineKind.DirectHttp)
                 return DirectHttpEngine.Probe(input, settings, cancellationToken);
             if (engine == EngineKind.Ytdlp)
@@ -284,6 +297,7 @@ namespace KTM3u8Downloader
                 ProxyAddress = s.Proxy,
                 MaxThreads = ParseUInt(s.MaxThreads, 32),
                 MinThreads = ParseUInt(s.MinThreads, 16),
+                HlsVodMaxConcurrency = s.HlsVodMaxConcurrency,
                 RetryCount = ParseUInt(s.RetryCount, 15),
                 TimeOut = ParseUInt(s.TimeOut, 10),
                 EnableBinaryMerge = s.BinaryMerge,
@@ -338,6 +352,11 @@ namespace KTM3u8Downloader
 
     public class CoreResult
     {
+        /// <summary>本次取消或失败后是否仍有可续传检查点。</summary>
+        public bool CanResume { get; set; }
+        public string ResumableStatePath { get; set; } = "";
+        /// <summary>是否因本地磁盘空间不足或本地文件 IO 故障中止。</summary>
+        public bool IsDiskFullError { get; set; }
         public bool Success { get; set; }
         public int ExitCode { get; set; }
         public string Message { get; set; } = "";

@@ -35,6 +35,11 @@ public sealed class TaskOptions
     public string FormatId { get; set; } = "";
     public string CookieFile { get; set; } = "";
 
+    public int? DirectHttpMaxConcurrency { get; set; }
+    public int? HlsVodMaxConcurrency { get; set; }
+    public int? YtdlpConcurrentFragments { get; set; }
+    public long? YtdlpSpeedLimitBytesPerSecond { get; set; }
+
     public int PerTaskMaxThreads => Math.Max(2, MaxThreads / Math.Max(1, Concurrency));
 
     public int PerTaskMinThreads
@@ -63,13 +68,28 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
     private string _durationText = "";
     private string _engineType = "HlsDash";
     private string _progressTextOverride = "";
+    private string _threadInfo = "";
+    private string _lastError = "";
+    private bool _canResume;
+    private string _name = "";
 
     public event PropertyChangedEventHandler PropertyChanged;
 
     public int Id { get; set; } = Interlocked.Increment(ref _nextId);
+    public string TaskId { get; set; } = Guid.NewGuid().ToString("N")[..16];
     public string Source { get; set; } = "";
-    public string Name { get; set; } = "";
+    public string Name
+    {
+        get => _name;
+        set
+        {
+            if (SetField(ref _name, value ?? ""))
+                OnPropertyChanged(nameof(DisplayName));
+        }
+    }
     public string SaveName { get; set; } = "";
+    public bool HasExplicitSaveName { get; set; }
+    public bool SourceRedacted { get; set; }
     public string TaskDir { get; set; } = "";
     public string WorkDir { get; set; } = "";
     public TaskOptions Options { get; set; } = new();
@@ -93,7 +113,10 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
         set
         {
             if (SetField(ref _engineType, value))
+            {
                 OnPropertyChanged(nameof(CanImmediateSalvage));
+                OnPropertyChanged(nameof(CanUpdateUrlAndResume));
+            }
         }
     }
 
@@ -120,6 +143,8 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
                 OnPropertyChanged(nameof(CanImmediateSalvage));
                 OnPropertyChanged(nameof(CanOpenOutput));
                 OnPropertyChanged(nameof(IsIndeterminate));
+                OnPropertyChanged(nameof(CanResumeNow));
+                OnPropertyChanged(nameof(CanUpdateUrlAndResume));
             }
         }
     }
@@ -162,6 +187,31 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
         set => SetField(ref _message, value);
     }
 
+    public string ThreadInfo
+    {
+        get => _threadInfo;
+        set => SetField(ref _threadInfo, value);
+    }
+
+    public string LastError
+    {
+        get => _lastError;
+        set => SetField(ref _lastError, value);
+    }
+
+    public bool CanResume
+    {
+        get => _canResume;
+        set
+        {
+            if (SetField(ref _canResume, value))
+            {
+                OnPropertyChanged(nameof(CanResumeNow));
+                OnPropertyChanged(nameof(CanUpdateUrlAndResume));
+            }
+        }
+    }
+
     public string OutputFilePath
     {
         get => _outputFilePath;
@@ -185,6 +235,7 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
     [JsonIgnore] public bool Failed { get; set; }
     [JsonIgnore] public bool Cancelled { get; set; }
     [JsonIgnore] public bool ImmediateSalvageRequested { get; set; }
+    [JsonIgnore] public bool QueueEventsBound { get; set; }
     [JsonIgnore] public Services.CoreRunner Core { get; } = new();
     [JsonIgnore] public ObservableCollection<string> Logs { get; } = new();
 
@@ -196,7 +247,7 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
         {
             if (!string.IsNullOrWhiteSpace(ProgressTextOverride))
                 return ProgressTextOverride;
-            if (EngineType != "HlsDash")
+            if (EngineType is not ("HlsDash" or "HlsVod"))
                 return ProgressPercent > 0 ? $"{ProgressPercent:0.0}%" : "-";
             return Expected > 0
                 ? $"{Math.Min(Done, Expected)} / {Expected} 片"
@@ -204,7 +255,7 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
         }
     }
 
-    public bool IsFinished => Status is "成功" or "失败" or "已停止" or "部分完成" or "已检查缺口" or "兜底失败";
+    public bool IsFinished => Status is "成功" or "失败" or "已停止" or "已暂停" or "部分完成" or "已检查缺口" or "兜底失败";
 
     public bool IsActive => Status is "排队中" or "启动中" or "解析中" or "下载中" or "合并中" or "兜底合并中" or "手动合并中";
 
@@ -212,10 +263,14 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
 
     public bool IsIndeterminate => Status is "解析中" or "合并中" or "兜底合并中" or "手动合并中" or "启动中";
 
+    public bool CanResumeNow => !IsActive && CanResume && !SourceRedacted;
+
+    public bool CanUpdateUrlAndResume => !IsActive && (CanResume || (EngineType == "DirectHttp" && Status is "已暂停" or "已停止" or "失败"));
+
     /// <summary>
     /// 支持在下载过程中（无需等重试跑满）或已停止/失败状态下直接点击"手动兜底合并"（仅 HLS/DASH 切片任务可用）。
     /// </summary>
-    public bool CanImmediateSalvage => EngineType == "HlsDash" && !Merging && Status is "下载中" or "已停止" or "失败" or "部分完成" or "兜底失败" or "已检查缺口" or "成功";
+    public bool CanImmediateSalvage => EngineType is "HlsDash" or "HlsVod" && !Merging && Status is "下载中" or "已停止" or "失败" or "部分完成" or "兜底失败" or "已检查缺口" or "成功";
 
     public bool CanOpenOutput => !string.IsNullOrWhiteSpace(OutputFilePath) && File.Exists(OutputFilePath);
 
@@ -240,12 +295,17 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
 public sealed class TaskHistoryRecord
 {
     public int Id { get; set; }
+    public string TaskId { get; set; } = "";
     public string Source { get; set; } = "";
     public string Name { get; set; } = "";
     public string SaveName { get; set; } = "";
+    public bool HasExplicitSaveName { get; set; }
+    public bool SourceRedacted { get; set; }
     public string TaskDir { get; set; } = "";
     public string WorkDir { get; set; } = "";
     public string Status { get; set; } = "";
+    public string EngineType { get; set; } = "HlsDash";
+    public bool CanResume { get; set; }
     public int Expected { get; set; }
     public int Done { get; set; }
     public double ProgressPercent { get; set; }

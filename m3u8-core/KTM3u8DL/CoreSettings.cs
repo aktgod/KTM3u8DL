@@ -39,10 +39,22 @@ namespace KTM3u8Downloader
         public string EngineMode { get; set; } = "Auto";
         /// <summary>yt-dlp 指定格式 ID（可选）</summary>
         public string FormatId { get; set; } = "";
-        /// <summary>yt-dlp 使用的 Netscape Cookies 文件路径（可选）</summary>
+        /// <summary>直链和 yt-dlp 使用的 Netscape Cookies 文件路径（可选）。</summary>
         public string CookieFile { get; set; } = "";
         /// <summary>显式指定 yt-dlp.exe 路径（可选）</summary>
         public string YtdlpPath { get; set; } = "";
+
+        /// <summary>直链续传的稳定任务标识。为空时使用单次有效的随机标识。</summary>
+        public string TaskId { get; set; } = "";
+        /// <summary>未显式指定文件名时，保留远端原名及完整后缀。</summary>
+        public bool PreserveOriginalFileName { get; set; } = true;
+        /// <summary>取消或可恢复失败后保留直链临时文件和检查点。</summary>
+        public bool KeepPartialOnCancelOrFailure { get; set; } = true;
+
+        public int? DirectHttpMaxConcurrency { get; set; }
+        public int? HlsVodMaxConcurrency { get; set; }
+        public int? YtdlpConcurrentFragments { get; set; }
+        public long? YtdlpSpeedLimitBytesPerSecond { get; set; }
 
         [JsonIgnore]
         public string SourcePath { get; private set; } = "";

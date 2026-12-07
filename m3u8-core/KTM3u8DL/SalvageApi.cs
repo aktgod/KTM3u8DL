@@ -5,6 +5,9 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Threading;
+using KTM3u8Downloader.Engines;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -76,7 +79,7 @@ public static class SalvageApi
             {
                 var info = doc.RootElement.GetProperty("m3u8Info");
                 if (info.TryGetProperty("extMAP", out var mapEl))
-                    mapUrl = mapEl.GetString()?.Split('|')[0] ?? "";
+                    mapUrl = mapEl.GetString() ?? "";
                 if (info.TryGetProperty("segments", out var segs))
                 {
                     foreach (var part in segs.EnumerateArray())
@@ -222,40 +225,64 @@ public static class SalvageApi
         return sb.ToString();
     }
 
-    private static bool TryDownload(string url, string savePath, SalvageRequest req, out string error)
+    private static bool TryDownload(string value, string savePath, SalvageRequest req, out string error)
     {
         error = "";
+        string temporary = Path.Combine(Path.GetDirectoryName(savePath), $".ktmap-{Guid.NewGuid():N}.downloading");
         try
         {
-            var handler = new HttpClientHandler();
-            if (!string.IsNullOrWhiteSpace(req.Proxy))
+            var map = HlsMapLocation.Parse(value);
+            int seconds = Math.Clamp(req.TimeoutSeconds, 5, 3600);
+            var timeout = TimeSpan.FromSeconds(seconds);
+            var session = DownloadSession.Shared;
+            using var client = DirectHttpEngine.CreateClient(new CoreSettings { Proxy = req.Proxy }, seconds, managedTransfer: true);
+            using var result = session.SendAsync(client, new Uri(map.Url), (uri, sameOrigin) =>
             {
-                handler.Proxy = new WebProxy(req.Proxy);
-                handler.UseProxy = true;
-            }
-            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(Math.Max(5, req.TimeoutSeconds)) };
-            using var msg = new HttpRequestMessage(HttpMethod.Get, url);
-            foreach (var line in req.Headers.Split(new[] { '\n', ';' }, StringSplitOptions.RemoveEmptyEntries))
+                var message = DirectHttpEngine.BuildRequest(HttpMethod.Get, uri, Regex.Replace(req.Headers ?? "", @";\s*(?=[A-Za-z0-9-]+\s*:)", "|"), sameOrigin);
+                if (map.End is long end)
+                    message.Headers.Range = new RangeHeaderValue(map.Offset, end);
+                return message;
+            }, timeout, null, CancellationToken.None).GetAwaiter().GetResult();
+            var response = result.Message;
+            response.EnsureSuccessStatusCode();
+            if (map.End is long rangeEnd)
+                DirectHttpEngine.ValidateRange(response, map.Offset, rangeEnd, null);
+            else if (response.StatusCode != HttpStatusCode.OK)
+                throw new InvalidDataException("初始化片段未返回完整内容。");
+            else
+                DirectHttpEngine.ValidateEncoding(response);
+
+            long? expected = map.Length ?? response.Content.Headers.ContentLength;
+            long written = 0;
+            using (var input = response.Content.ReadAsStream())
+            using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write))
             {
-                int colon = line.IndexOf(':');
-                if (colon <= 0) continue;
-                string k = line.Substring(0, colon).Trim();
-                string v = line.Substring(colon + 1).Trim();
-                if (k.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
-                    k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
-                try { msg.Headers.TryAddWithoutValidation(k, v); } catch { }
+                var buffer = new byte[32 * 1024];
+                int read;
+                while ((read = session.ReadAsync(input, buffer, timeout, null, CancellationToken.None)
+                    .GetAwaiter().GetResult()) != 0)
+                {
+                    if (expected.HasValue && read > expected.Value - written)
+                        throw new InvalidDataException("初始化片段超出预期长度。");
+                    output.Write(buffer, 0, read);
+                    written += read;
+                }
             }
-            using var resp = client.Send(msg);
-            resp.EnsureSuccessStatusCode();
-            byte[] data = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
-            if (data.Length == 0) { error = "响应内容为空"; return false; }
-            File.WriteAllBytes(savePath, data);
+            if (written == 0 || (expected.HasValue && written != expected.Value))
+                throw new InvalidDataException("初始化片段的长度不匹配。");
+            File.Move(temporary, savePath, overwrite: true);
             return true;
         }
         catch (Exception ex)
         {
-            error = ex.Message;
+            error = DownloadMetrics.Summarize(ex);
             return false;
+        }
+        finally
+        {
+            try { File.Delete(temporary); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
     }
 

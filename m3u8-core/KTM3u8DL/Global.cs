@@ -8,6 +8,9 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using KTM3u8Downloader.Engines;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -575,152 +578,117 @@ namespace KTM3u8Downloader
         /// <summary>
         /// Http下载文件
         /// </summary>
-        public static void HttpDownloadFile(string url, string path, int timeOut = 20000, string headers = "", long startByte = 0, long expectByte = -1)
+        internal static void HttpDownloadFile(HttpClient client, string url, string path, int timeOut,
+            string headers, long startByte, long expectByte, DownloadMetrics metrics, CancellationToken ct, Action started)
         {
-            int retry = 0;
-            reDownload:
-            try
-            {
-                if (File.Exists(path))
-                    File.Delete(path);
-                if (shouldStop)
-                    return;
+            var session = DownloadSession.Shared;
+            var timeout = TimeSpan.FromMilliseconds(Math.Max(1, timeOut));
+            long? end = expectByte == -1 ? null : checked(startByte + expectByte - 1);
+            if (end.HasValue && (startByte < 0 || expectByte <= 0))
+                throw new InvalidDataException("媒体分片的字节范围无效。");
 
-                reProcess:
-                HttpWebRequest request = WebRequest.Create(url) as HttpWebRequest;
-                request.Timeout = timeOut;
-                request.ReadWriteTimeout = timeOut; //重要
-                request.AllowAutoRedirect = false; //手动处理重定向，否则会丢失Referer
-                request.KeepAlive = false;
-                request.Method = "GET";
-                if (NoProxy)
+            using var result = session.SendAsync(client, new Uri(url), (uri, sameOrigin) =>
+            {
+                var message = DirectHttpEngine.BuildRequest(HttpMethod.Get, uri, headers, sameOrigin);
+                string target = uri.AbsoluteUri;
+                if (!HasRequestHeader(headers, "User-Agent") && target.Contains("data.video.iqiyi.com"))
                 {
-                    request.Proxy = null;
+                    message.Headers.Remove("User-Agent");
+                    message.Headers.TryAddWithoutValidation("User-Agent", "QYPlayer/Android/4.4.5;NetType/3G;QTP/1.1.4.3");
                 }
-                else if (UseProxyAddress != "")
+                if (target.Contains("pcvideo") && target.Contains(".titan.mgtv.com"))
                 {
-                    SetProxy(request);
+                    if (!HasRequestHeader(headers, "User-Agent"))
+                        message.Headers.Remove("User-Agent");
+                    if (!target.Contains("/internettv") && message.Headers.Referrer == null)
+                        message.Headers.Referrer = new Uri("https://www.mgtv.com");
+                    message.Headers.TryAddWithoutValidation("Cookie", "MQGUID");
                 }
-                if (url.Contains("data.video.iqiyi.com"))
-                    request.UserAgent = "QYPlayer/Android/4.4.5;NetType/3G;QTP/1.1.4.3";
-                else if (url.Contains("pcvideo") && url.Contains(".titan.mgtv.com"))
-                {
-                    request.UserAgent = "";
-                    if (!url.Contains("/internettv/"))
-                        request.Referer = "https://www.mgtv.com";
-                    request.Headers.Add("Cookie", "MQGUID");
-                }
-                else if (url.Contains(".xboku.com/")) //独播库
-                {
-                    request.Referer = "https://my.duboku.vip/static/player/videojs.html";
-                }
+                else if (target.Contains(".xboku.com/") && message.Headers.Referrer == null)
+                    message.Headers.Referrer = new Uri("https://my.duboku.vip");
+
+                if (end.HasValue)
+                    message.Headers.Range = new RangeHeaderValue(startByte, end.Value);
                 else
-                    request.UserAgent = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/78.0.3904.108 Safari/537.36";
-                //下载部分字节
-                if (expectByte != -1)
-                    request.AddRange("bytes", startByte, startByte + expectByte - 1);
-                //添加headers
-                if (headers != "")
                 {
-                    foreach (string att in headers.Split('|'))
-                    {
-                        try
-                        {
-                            if (att.Split(':')[0].ToLower() == "referer")
-                                request.Referer = att.Substring(att.IndexOf(":") + 1);
-                            else if (att.Split(':')[0].ToLower() == "user-agent")
-                                request.UserAgent = att.Substring(att.IndexOf(":") + 1);
-                            else if (att.Split(':')[0].ToLower() == "range")
-                                request.AddRange(Convert.ToInt32(att.Substring(att.IndexOf(":") + 1).Split('-')[0], Convert.ToInt32(att.Substring(att.IndexOf(":") + 1).Split('-')[1])));
-                            else if (att.Split(':')[0].ToLower() == "accept")
-                                request.Accept = att.Substring(att.IndexOf(":") + 1);
-                            else
-                                request.Headers.Add(att);
-                        }
-                        catch (Exception e)
-                        {
-                            LOGGER.WriteLineError(e.Message);
-                        }
-                    }
+                    var supplied = GetRequestHeader(headers, "Range");
+                    if (RangeHeaderValue.TryParse(supplied, out var range))
+                        message.Headers.Range = range;
                 }
+                return message;
+            }, timeout, metrics, ct, started).GetAwaiter().GetResult();
 
-                long totalLen = 0;
-                long downLen = 0;
-                bool pngHeader = false; //PNG HEADER检测
-                using (var response = (HttpWebResponse)request.GetResponse())
-                {
-                    //302
-                    if (response.Headers.Get("Location") != null)
-                    {
-                        url = response.Headers.Get("Location");
-                        response.Close();
-                        goto reProcess;
-                    }
-                    using (var responseStream = response.GetResponseStream())
-                    {
-                        using (var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Write))
-                        {
-                            //responseStream.CopyTo(stream);
-                            totalLen = response.ContentLength;
-                            byte[] bArr = new byte[1024];
-                            int size = responseStream.Read(bArr, 0, (int)bArr.Length);
-                            if (!pngHeader && size > 3 && 137 == bArr[0] && 80 == bArr[1] && 78 == bArr[2] && 71 == bArr[3])
-                            {
-                                pngHeader = true;
-                            }
-                            //GIF HEADER检测
-                            if (!pngHeader && size > 3 && 0x47 == bArr[0] && 0x49 == bArr[1] && 0x46 == bArr[2] && 0x38 == bArr[3])
-                            {
-                                bArr = bArr.Skip(42).ToArray();
-                                size -= 42;
-                                downLen += 42;
-                            }
-                            //BMP HEADER检测
-                            if (!pngHeader && size > 10 && 0x42 == bArr[0] && 0x4D == bArr[1] && 0x00 == bArr[5] && 0x00 == bArr[6] && 0x00 == bArr[7] && 0x00 == bArr[8])
-                            {
-                                bArr = bArr.Skip(0x3E).ToArray();
-                                size -= 0x3E;
-                                downLen += 0x3E;
-                            }
-                            while (size > 0)
-                            {
-                                stream.Write(bArr, 0, size);
-                                downLen += size;
-                                BYTEDOWN += size; //计算下载速度
-                                if (MAX_SPEED != 0)
-                                    while (BYTEDOWN >= MAX_SPEED * 1024 * DownloadManager.CalcTime)  //限速
-                                    {
-                                        Thread.Sleep(1);
-                                    }
-                                size = responseStream.Read(bArr, 0, (int)bArr.Length);
-                                if (shouldStop)
-                                {
-                                    request.Abort();
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if (shouldStop)
-                    try { File.Delete(path); } catch (Exception) { }
-                if (totalLen != -1 && downLen != totalLen)
-                    try { File.Delete(path); } catch (Exception) { }
-                if (pngHeader)
-                    TrySkipPngHeader(path);
+            var response = result.Message;
+            response.EnsureSuccessStatusCode();
+            if (end.HasValue)
+                DirectHttpEngine.ValidateRange(response, startByte, end.Value, null);
+            else if (response.StatusCode != HttpStatusCode.OK && GetRequestHeader(headers, "Range") == null)
+                throw new InvalidDataException("媒体分片未返回完整内容。");
+            else
+                DirectHttpEngine.ValidateEncoding(response);
 
-            }
-            catch (Exception e)
+            long? expected = end.HasValue ? expectByte : response.Content.Headers.ContentLength;
+            long received = 0;
+            var buffer = new byte[16 * 1024];
+            using (var input = response.Content.ReadAsStream(ct))
+            using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
             {
-                LOGGER.WriteLineError("DOWN: " + e.Message + " " + url);
-                try { File.Delete(path); } catch (Exception) { }
-                if (retry++ < 3)
+                int Read(Memory<byte> bytes)
                 {
-                    Thread.Sleep(1000);
-                    LOGGER.WriteLineError($"DOWN: AUTO RETRY {retry}/3 " + url);
-                    goto reDownload;
+                    // Preserve the legacy CLI task-level limit alongside the shared limit.
+                    if (MAX_SPEED > 0)
+                    {
+                        while (Interlocked.Read(ref DownloadContext.Current.BYTEDOWN) >= MAX_SPEED * 1024 * Math.Max(1, DownloadManager.CalcTime))
+                            if (ct.WaitHandle.WaitOne(10)) ct.ThrowIfCancellationRequested();
+                    }
+                    int n = session.ReadAsync(input, bytes, timeout, metrics, ct).GetAwaiter().GetResult();
+                    received += n;
+                    Interlocked.Add(ref DownloadContext.Current.BYTEDOWN, n);
+                    if (expected.HasValue && received > expected.Value)
+                        throw new InvalidDataException("媒体分片超出预期长度。");
+                    return n;
                 }
+
+                // Buffer enough of the prefix to identify the legacy image wrappers even at low rates.
+                int prefix = 0;
+                while (prefix < 62)
+                {
+                    int n = Read(buffer.AsMemory(prefix, 62 - prefix));
+                    if (n == 0) break;
+                    prefix += n;
+                }
+                bool png = prefix >= 4 && buffer.AsSpan(0, 4).SequenceEqual(new byte[] { 137, 80, 78, 71 });
+                int skip = 0;
+                if (prefix >= 42 && buffer.AsSpan(0, 4).SequenceEqual(new byte[] { 0x47, 0x49, 0x46, 0x38 }))
+                    skip = 42;
+                else if (prefix >= 62 && buffer[0] == 0x42 && buffer[1] == 0x4D &&
+                    buffer[6] == 0 && buffer[7] == 0 && buffer[8] == 0)
+                    skip = 62;
+                output.Write(buffer, skip, prefix - skip);
+                int read;
+                while ((read = Read(buffer)) != 0)
+                    output.Write(buffer, 0, read);
+                if (received == 0 || (expected.HasValue && received != expected.Value))
+                    throw new InvalidDataException("媒体分片没有读取到预期的字节数。");
+                output.Dispose();
+                if (png)
+                    TrySkipPngHeader(path);
             }
+        }
+
+
+
+        private static bool HasRequestHeader(string headers, string name) => GetRequestHeader(headers, name) != null;
+
+        private static string GetRequestHeader(string headers, string name)
+        {
+            foreach (var entry in (headers ?? "").Split('|', '\n'))
+            {
+                int colon = entry.IndexOf(':');
+                if (colon > 0 && entry[..colon].Trim().Equals(name, StringComparison.OrdinalIgnoreCase))
+                    return entry[(colon + 1)..].Trim();
+            }
+            return null;
         }
 
         /// <summary>

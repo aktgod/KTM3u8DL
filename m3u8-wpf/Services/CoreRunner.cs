@@ -15,7 +15,7 @@ public sealed class CoreRunner
     public bool IsRunning { get; private set; }
     public CoreResult LastResult { get; private set; }
 
-    public Task<int> StartAsync(string source, TaskOptions options, string saveName)
+    public Task<int> StartAsync(string source, TaskOptions options, string saveName, string taskId = "")
     {
         if (IsRunning)
             throw new InvalidOperationException("该任务已有下载在运行");
@@ -24,7 +24,7 @@ public sealed class CoreRunner
         var cts = new CancellationTokenSource();
         _cts = cts;
 
-        var settings = BuildSettings(options);
+        var settings = BuildSettings(options, taskId);
         var progress = new ProgressSink(p => ProgressReceived?.Invoke(p));
 
         return Task.Run(() =>
@@ -64,10 +64,13 @@ public sealed class CoreRunner
         try { _cts?.Cancel(); } catch { }
     }
 
-    public static CoreSettings BuildSettings(TaskOptions o)
+    public static CoreSettings BuildSettings(TaskOptions o, string taskId = "")
     {
         return new CoreSettings
         {
+            TaskId = taskId ?? "",
+            PreserveOriginalFileName = true,
+            KeepPartialOnCancelOrFailure = true,
             WorkDir = o.WorkDir,
             Headers = o.Headers,
             Proxy = o.Proxy,
@@ -86,8 +89,23 @@ public sealed class CoreRunner
             DisableCheck = o.DisableCheck,
             EngineMode = o.EngineMode,
             FormatId = o.FormatId,
-            CookieFile = o.CookieFile
+            CookieFile = o.CookieFile,
+            DirectHttpMaxConcurrency = o.DirectHttpMaxConcurrency,
+            HlsVodMaxConcurrency = o.HlsVodMaxConcurrency,
+            YtdlpConcurrentFragments = o.YtdlpConcurrentFragments,
+            YtdlpSpeedLimitBytesPerSecond = o.YtdlpSpeedLimitBytesPerSecond
         };
+    }
+
+    public static void ConfigureCoreSession(AppSettings s)
+    {
+        if (s == null) return;
+        M3u8Core.ConfigureSession(new CoreSessionOptions
+        {
+            GlobalMaxConcurrentRequests = Math.Clamp(s.GlobalMaxConcurrentRequests, 1, 64),
+            PerHostMaxConcurrentRequests = Math.Clamp(s.PerHostMaxConcurrentRequests, 1, 32),
+            GlobalSpeedLimitBytesPerSecond = s.GlobalSpeedLimitKBps > 0 ? s.GlobalSpeedLimitKBps * 1024L : 0L
+        });
     }
 
     private sealed class ProgressSink : IProgress<CoreProgress>

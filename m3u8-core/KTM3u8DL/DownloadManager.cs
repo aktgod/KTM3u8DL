@@ -3,6 +3,9 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Collections.Generic;
+using System.Net.Http;
+using KTM3u8Downloader.Engines;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,7 +14,7 @@ namespace KTM3u8Downloader
 {
     class DownloadManager
     {
-        private int stopCount = 0;           //速度为零的停止
+
 
         private string jsonFile = string.Empty;
         private int total = 0;
@@ -44,61 +47,6 @@ namespace KTM3u8Downloader
         public static int PartsCount { get => DownloadContext.Current.PartsCount; set => DownloadContext.Current.PartsCount = value; }
         public static bool DisableIntegrityCheck { get => DownloadContext.Current.DisableIntegrityCheck; set => DownloadContext.Current.DisableIntegrityCheck = value; } //关闭完整性检查
         public static bool HasExtMap { get => DownloadContext.Current.HasExtMap; set => DownloadContext.Current.HasExtMap = value; } //是否有MAP
-
-        // 阶段 2：cts/timer 从静态单例改为当前任务上下文的字段，避免多任务互相取消/串速。
-        private CancellationTokenSource cts { get => DownloadContext.Current.Cts; set => DownloadContext.Current.Cts = value; }
-        private System.Timers.Timer timer { get => DownloadContext.Current.Timer; set => DownloadContext.Current.Timer = value; }
-
-        public DownloadManager()
-        {
-            // 阶段 2：timer 按任务上下文持有，且在线程池回调入口显式绑定上下文，
-            // 否则 AsyncLocal 不会随 System.Timers.Timer 的线程池回调流动，导致串任务。
-            var ctx = DownloadContext.Current;
-            var t = ctx.Timer;
-            if (t == null)
-            {
-                t = new System.Timers.Timer(1000 * ctx.CalcTime) { AutoReset = true };
-                t.Elapsed += (s, e) =>
-                {
-                    using (new DownloadContextScope(ctx))
-                    {
-                        var eta = "";
-                        if (ToDoSize != 0)
-                        {
-                            eta = " @ " + Global.FormatTime(Convert.ToInt32(ToDoSize / (Global.BYTEDOWN / CalcTime)));
-                        }
-                        var print = Global.FormatFileSize((Global.BYTEDOWN) / CalcTime) + "/s" + eta;
-                        ProgressReporter.Report("", "(" + print + ")");
-
-                        if (Global.HadReadInfo && Global.BYTEDOWN <= Global.STOP_SPEED * 1024 * CalcTime)
-                        {
-                            stopCount++;
-                            eta = "";
-                            if (ToDoSize != 0)
-                            {
-                                eta = " @ " + Global.FormatTime(Convert.ToInt32(ToDoSize / (Global.BYTEDOWN / CalcTime)));
-                            }
-                            print = Global.FormatFileSize((Global.BYTEDOWN) / CalcTime) + "/s [" + stopCount + "]" + eta;
-                            ProgressReporter.Report("", "(" + print + ")");
-
-                            if (stopCount >= 12)
-                            {
-                                Global.ShouldStop = true;
-                                cts.Cancel();
-                                timer.Enabled = false;
-                            }
-                        }
-                        else
-                        {
-                            stopCount = 0;
-                            Global.BYTEDOWN = 0;
-                            Global.ShouldStop = false;
-                        }
-                    }
-                };
-                ctx.Timer = t;
-            }
-        }
 
         public void DoDownload()
         {
@@ -141,197 +89,212 @@ namespace KTM3u8Downloader
                 return;
             }
 
-            Global.ShouldStop = false; //是否该停止下载
+            var context = DownloadContext.Current;
 
-            if (!Directory.Exists(DownDir))
-                Directory.CreateDirectory(DownDir); //新建文件夹  
-            Watcher watcher = new Watcher(DownDir);
-            watcher.Total = total;
-            watcher.PartsCount = PartsCount;
-            watcher.WatcherStrat();
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken, context.Cts.Token);
+            var ct = cancellation.Token;
+            using var client = DirectHttpEngine.CreateClient(new CoreSettings
+            {
+                Proxy = Global.UseProxyAddress,
+                NoProxy = Global.NoProxy
+            }, Math.Max(1, TimeOut / 1000), managedTransfer: true);
 
-            //开始计算速度
-            timer.Enabled = true;
-            cts = new CancellationTokenSource();
+            var pieces = new List<Downloader>(total);
+            for (int part = 0; part < parts.Count; part++)
+            {
+                foreach (var info in (JArray)parts[part])
+                {
+                    string fileUrl = info["segUri"].Value<string>();
+                    if (fileUrl.EndsWith(".vtt", StringComparison.OrdinalIgnoreCase) ||
+                        fileUrl.EndsWith(".webvtt", StringComparison.OrdinalIgnoreCase))
+                        isVTT = true;
+                    string path = Path.Combine(DownDir, "Part_" + part.ToString(partsPadZero),
+                        info["index"].Value<int>().ToString(segsPadZero) + ".tsdownloading");
+                    pieces.Add(new Downloader
+                    {
+                        FileUrl = fileUrl,
+                        SavePath = path,
+                        Headers = Headers,
+                        Method = info["method"].Value<string>(),
+                        Key = info["key"]?.Value<string>(),
+                        Iv = info["iv"]?.Value<string>(),
+                        StartByte = info["startByte"]?.Value<long>() ?? 0,
+                        ExpectByte = info["expectByte"]?.Value<long>() ?? -1,
+                        TimeOut = TimeOut
+                    });
+                }
+            }
 
-            //开始调用下载
-            LOGGER.WriteLine(strings.startDownloading);
-            LOGGER.PrintLine(strings.startDownloading, LOGGER.Warning);
-
-            //下载MAP文件（若有）
-            downloadMap:
-            if (DownloadContext.Current.CancellationToken.IsCancellationRequested)
-                return;
+            Downloader map = null;
+            string mapValue = initJson["m3u8Info"]["extMAP"]?.Value<string>();
+            HasExtMap = !string.IsNullOrEmpty(mapValue);
             if (HasExtMap)
             {
-                LOGGER.PrintLine(strings.downloadingMapFile);
-                Downloader sd = new Downloader();
-                sd.TimeOut = TimeOut;
-                sd.FileUrl = initJson["m3u8Info"]["extMAP"].Value<string>();
-                sd.Headers = Headers;
-                sd.Method = "NONE";
-                if (sd.FileUrl.Contains("|"))  //有range
+                var location = HlsMapLocation.Parse(mapValue);
+                map = new Downloader
                 {
-                    string[] tmp = sd.FileUrl.Split('|');
-                    sd.FileUrl = tmp[0];
-                    sd.StartByte = Convert.ToUInt32(tmp[1].Split('@')[1]);
-                    sd.ExpectByte = Convert.ToUInt32(tmp[1].Split('@')[0]);
-                }
-                sd.SavePath = DownDir + "\\!MAP.tsdownloading";
-                if (File.Exists(sd.SavePath))
-                    File.Delete(sd.SavePath);
-                if (File.Exists(DownDir + "\\Part_0\\!MAP.ts"))
-                    File.Delete(DownDir + "\\Part_0\\!MAP.ts");
-                sd.Down();  //开始下载
-                if (!File.Exists(DownDir + "\\!MAP.ts")) //检测是否成功下载
-                {
-                    Thread.Sleep(1000);
-                    goto downloadMap;
-                }
+                    FileUrl = location.Url,
+                    SavePath = Path.Combine(DownDir, "!MAP.tsdownloading"),
+                    Headers = Headers,
+                    Method = "NONE",
+                    StartByte = location.Offset,
+                    ExpectByte = location.Length ?? -1,
+                    TimeOut = TimeOut
+                };
             }
 
-            //首先下载第一个分片
-            JToken firstSeg = JArray.Parse(parts[0].ToString())[0];
-            if (!File.Exists(DownDir + "\\Part_" + 0.ToString(partsPadZero) + "\\" + firstSeg["index"].Value<int>().ToString(segsPadZero) + ".ts"))
+            int originCount = pieces.Select(piece => piece.FileUrl).Append(map?.FileUrl)
+                .Select(url => Uri.TryCreate(url, UriKind.Absolute, out var uri) && !uri.IsFile ? uri.IdnHost : null)
+                .Where(host => host != null).Distinct(StringComparer.OrdinalIgnoreCase).Count();
+            var metrics = context.VodMetrics ??= new DownloadMetrics("HlsVod", Threads, originCount);
+            var pending = pieces.Where(piece => !File.Exists(Path.ChangeExtension(piece.SavePath, ".ts"))).ToList();
+            int completed = pieces.Count - pending.Count;
+            int lowSpeedTicks = 0;
+            metrics.SetPending(pending.Count + (map == null ? 0 : 1));
+            context.VodStage = "Downloading";
+
+            void Report(long speed)
             {
-                try
+                int done = Volatile.Read(ref completed);
+                double percent = total > 0 ? done * 100.0 / total : 0;
+                ProgressReporter.Report($"Progress: {done}/{total} ({percent:0.00}%)",
+                    $"({Global.FormatFileSize(speed)}/s)");
+            }
+
+            bool DownloadPiece(Downloader piece, bool isMedia)
+            {
+                bool started = false;
+                void MarkStarted()
                 {
-                    Downloader sd = new Downloader();
-                    sd.TimeOut = TimeOut;
-                    sd.SegDur = firstSeg["duration"].Value<double>();
-                    if (sd.SegDur < 0) sd.SegDur = 0; //防止负数
-                    sd.FileUrl = firstSeg["segUri"].Value<string>();
-                    //VTT字幕
-                    if (isVTT == false && (sd.FileUrl.Trim('\"').EndsWith(".vtt") || sd.FileUrl.Trim('\"').EndsWith(".webvtt")))
-                        isVTT = true;
-                    sd.Method = firstSeg["method"].Value<string>();
-                    if (sd.Method != "NONE")
+                    if (!started)
                     {
-                        sd.Key = firstSeg["key"].Value<string>();
-                        sd.Iv = firstSeg["iv"].Value<string>();
+                        started = true;
+                        metrics.StartedChunk();
                     }
-                    if (firstSeg["expectByte"] != null)
-                        sd.ExpectByte = firstSeg["expectByte"].Value<long>();
-                    if (firstSeg["startByte"] != null)
-                        sd.StartByte = firstSeg["startByte"].Value<long>();
-                    sd.Headers = Headers;
-                    sd.SavePath = DownDir + "\\Part_" + 0.ToString(partsPadZero) + "\\" + firstSeg["index"].Value<int>().ToString(segsPadZero) + ".tsdownloading";
-                    if (File.Exists(sd.SavePath))
-                        File.Delete(sd.SavePath);
-                    LOGGER.PrintLine(strings.downloadingFirstSegement);
-                    if (!Global.ShouldStop)
-                        sd.Down();  //开始下载
                 }
-                catch (Exception e)
+                int retries = Math.Max(0, RetryCount);
+                for (int attempt = 0; ; attempt++)
                 {
-                    //LOG.WriteLineError(e.ToString());
+                    if (attempt > 0)
+                        metrics.BeginRetry();
+                    try
+                    {
+                        if (attempt > 0 && ct.WaitHandle.WaitOne(Math.Min(4000, 250 << Math.Min(attempt - 1, 4))))
+                            ct.ThrowIfCancellationRequested();
+                        ct.ThrowIfCancellationRequested();
+                        if (File.Exists(piece.SavePath))
+                            File.Delete(piece.SavePath);
+                        long bytes = piece.DownloadVod(client, metrics, ct, MarkStarted);
+                        metrics.Confirm(bytes);
+                        if (isMedia)
+                        {
+                            lock (pieces)
+                                DownloadedSize += bytes;
+                            Interlocked.Increment(ref completed);
+                        }
+                        return true;
+                    }
+                    catch (Exception ex) when (ex is IOException or HttpRequestException or TimeoutException or
+                        InvalidDataException or FormatException or System.Security.Cryptography.CryptographicException)
+                    {
+                        MarkStarted();
+                        metrics.Error(ex);
+                        bool permanentHttpFailure = ex is HttpRequestException { StatusCode: { } status } &&
+                            (int)status < 500 && (int)status is not (408 or 429);
+                        if (permanentHttpFailure || attempt >= retries)
+                        {
+                            metrics.Failed();
+                            LOGGER.WriteLineError("分片下载失败: " + DownloadMetrics.Summarize(ex));
+                            return false;
+                        }
+                    }
+                    finally
+                    {
+                        if (attempt > 0)
+                            metrics.EndRetry();
+                    }
                 }
             }
 
-            if (Global.HadReadInfo == false)
+            LOGGER.WriteLine(strings.startDownloading);
+            LOGGER.PrintLine(strings.startDownloading, LOGGER.Warning);
+            Report(0);
+            var speedTimer = new System.Threading.Timer(_ =>
             {
-                string href = DownDir + "\\Part_" + 0.ToString(partsPadZero) + "\\" + firstSeg["index"].Value<int>().ToString(segsPadZero) + ".ts";
-                if (File.Exists(DownDir + "\\!MAP.ts"))
-                    href = DownDir + "\\!MAP.ts";
-                Global.GzipHandler(href);
-                bool flag = false;
-                foreach (string ss in (string[])Global.GetVideoInfo(href).ToArray(typeof(string)))
+                using var scope = new DownloadContextScope(context);
+                long speed = Interlocked.Exchange(ref context.BYTEDOWN, 0);
+                Report(speed);
+                if (Global.STOP_SPEED > 0 && Global.MAX_SPEED == 0 &&
+                    DownloadSession.Shared.Snapshot().GlobalSpeedLimitBytesPerSecond == 0 && Global.HadReadInfo)
                 {
-                    LOGGER.WriteLine(ss.Trim());
-                    LOGGER.PrintLine(ss.Trim(), 0);
-                    if (ss.Trim().Contains("Error in reading file"))
-                        flag = true;
+                    lowSpeedTicks = speed < Global.STOP_SPEED * 1024 ? lowSpeedTicks + 1 : 0;
+                    if (lowSpeedTicks >= 12)
+                        cancellation.Cancel();
                 }
-                LOGGER.PrintLine(strings.waitForCompletion, LOGGER.Warning);
-                if (!flag)
-                    Global.HadReadInfo = true;
-            }
-
-            //多线程设置
-            ParallelOptions parallelOptions = new ParallelOptions
-            {
-                MaxDegreeOfParallelism = Threads,
-                CancellationToken = cts.Token
-            };
-
-            //构造包含所有分片的新的segments
-            JArray segments = new JArray();
-            for (int i = 0; i < parts.Count; i++)
-            {
-                var tmp = JArray.Parse(parts[i].ToString());
-                for (int j = 0; j < tmp.Count; j++)
-                {
-                    JObject t = (JObject)tmp[j];
-                    t.Add("part", i);
-                    segments.Add(t);
-                }
-            }
-
-            //剔除第一个分片（已下载过）
-            segments.RemoveAt(0);
-
+            }, null, 1000, 1000);
             try
             {
-                ParallelLoopResult result = Parallel.ForEach(segments,
-                    parallelOptions,
-                    () => new Downloader(),
-                    (info, loopstate, index, sd) =>
-                    {
-                        if (Global.ShouldStop)
-                            loopstate.Stop();
-                        else
-                        {
-                            sd.TimeOut = TimeOut;
-                            sd.SegDur = info["duration"].Value<double>();
-                            if (sd.SegDur < 0) sd.SegDur = 0; //防止负数
-                                sd.FileUrl = info["segUri"].Value<string>();
-                            //VTT字幕
-                            if (isVTT == false && (sd.FileUrl.Trim('\"').EndsWith(".vtt") || sd.FileUrl.Trim('\"').EndsWith(".webvtt")))
-                                isVTT = true;
-                            sd.Method = info["method"].Value<string>();
-                            if (sd.Method != "NONE")
-                            {
-                                sd.Key = info["key"].Value<string>();
-                                sd.Iv = info["iv"].Value<string>();
-                            }
-                            if (firstSeg["expectByte"] != null)
-                                sd.ExpectByte = info["expectByte"].Value<long>();
-                            if (firstSeg["startByte"] != null)
-                                sd.StartByte = info["startByte"].Value<long>();
-                            sd.Headers = Headers;
-                            sd.SavePath = DownDir + "\\Part_" + info["part"].Value<int>().ToString(partsPadZero) + "\\" + info["index"].Value<int>().ToString(segsPadZero) + ".tsdownloading";
-                            if (File.Exists(sd.SavePath))
-                                File.Delete(sd.SavePath);
-                            if (!Global.ShouldStop)
-                                sd.Down();  //开始下载
-                            }
-                        return sd;
-                    },
-                    (sd) => { });
-
-                if (result.IsCompleted)
+                if (map != null)
                 {
-                    //LOGGER.WriteLine("Part " + (info["part"].Value<int>() + 1).ToString(partsPadZero) + " of " + parts.Count + " Completed");
+                    LOGGER.PrintLine(strings.downloadingMapFile);
+                    File.Delete(Path.ChangeExtension(map.SavePath, ".ts"));
+                    string previousMap = Path.Combine(DownDir, "Part_0", "!MAP.ts");
+                    if (File.Exists(previousMap))
+                        File.Delete(previousMap);
+                    if (!DownloadPiece(map, false))
+                    {
+                        context.VodStage = "Failed";
+                        return;
+                    }
                 }
+
+                var first = pieces.FirstOrDefault();
+                if (first != null && pending.Count > 0 && ReferenceEquals(first, pending[0]))
+                {
+                    LOGGER.PrintLine(strings.downloadingFirstSegement);
+                    DownloadPiece(first, true);
+                    pending.RemoveAt(0);
+                }
+
+                if (!Global.HadReadInfo)
+                {
+                    string infoPath = Path.ChangeExtension((map ?? first)?.SavePath ?? "", ".ts");
+                    if (File.Exists(infoPath))
+                    {
+                        Global.GzipHandler(infoPath);
+                        Global.HadReadInfo = true;
+                        foreach (string line in Global.GetVideoInfo(infoPath))
+                        {
+                            LOGGER.WriteLine(line.Trim());
+                            LOGGER.PrintLine(line.Trim(), 0);
+                            if (line.Contains("Error in reading file"))
+                                Global.HadReadInfo = false;
+                        }
+                    }
+                    LOGGER.PrintLine(strings.waitForCompletion, LOGGER.Warning);
+                }
+
+                Parallel.ForEach(pending, new ParallelOptions { MaxDegreeOfParallelism = Threads, CancellationToken = ct },
+                    piece => DownloadPiece(piece, true));
             }
-            catch (Exception)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                ;//捕获取消循环产生的异常
+                context.VodStage = context.CancellationToken.IsCancellationRequested ? "Canceled" : "Failed";
+                return;
             }
             finally
             {
-                cts.Dispose();
+                speedTimer.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                Report(0);
             }
 
-            watcher.WatcherStop();
-
-            //停止速度监测
-            timer.Enabled = false;
-
-            //检测是否下完
-            IsComplete(Convert.ToInt32(segCount));
+            if (ct.IsCancellationRequested)
+                return;
+            context.VodStage = completed == total || DisableIntegrityCheck ? (NoMerge ? "Completed" : "Merging") : "Failed";
+            Report(0);
+            IsComplete(total);
         }
-        
+
         public void IsComplete(int segCount)
         {
             int tsCount = 0;
@@ -352,19 +315,6 @@ namespace KTM3u8Downloader
             {
                 LOGGER.PrintLine(strings.downloadedCount + tsCount + " / " + segCount);
                 LOGGER.WriteLine(strings.downloadedCount + tsCount + " of " + segCount);
-                if (Count <= RetryCount)
-                {
-                    // 阶段 2：重试等待可被取消令牌打断
-                    if (DownloadContext.Current.Sleep(3000))
-                    {
-                        LOGGER.PrintLine("Download canceled.", LOGGER.Warning);
-                        return;
-                    }
-                    Count++;
-                    LOGGER.WriteLine(strings.retryCount + Count + " / " + RetryCount);
-                    LOGGER.PrintLine(strings.retryCount + Count + " / " + RetryCount, LOGGER.Warning);
-                    DoDownload();
-                }
             }
             else  //开始合并
             {

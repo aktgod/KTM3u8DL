@@ -29,25 +29,93 @@ public static class TaskFactory
             }
         }
 
-        string baseName = string.IsNullOrWhiteSpace(explicitName)
-            ? ExtractName(source)
-            : SanitizeName(explicitName);
-
-        int seq = Interlocked.Increment(ref _seq);
-        string saveName = $"{baseName}_{DateTime.Now:yyyyMMdd_HHmmss}_q{seq}";
         string workDir = string.IsNullOrWhiteSpace(options.WorkDir)
             ? AppPaths.DefaultDownloadsDir
             : options.WorkDir.Trim();
 
+        string taskId = Guid.NewGuid().ToString("N")[..16];
+        bool isHlsOrLocal = IsLikelyHlsOrLocal(source, options.EngineMode);
+        bool hasExplicitName = !string.IsNullOrWhiteSpace(explicitName);
+
+        string displayName;
+        string saveName;
+        string taskDir;
+
+        if (isHlsOrLocal)
+        {
+            string baseName = hasExplicitName
+                ? SanitizeName(explicitName)
+                : ExtractName(source);
+            int seq = Interlocked.Increment(ref _seq);
+            displayName = baseName;
+            saveName = $"{baseName}_{DateTime.Now:yyyyMMdd_HHmmss}_q{seq}";
+            taskDir = Path.Combine(workDir, saveName);
+        }
+        else
+        {
+            // 直链/大文件/网站任务：TaskId 与落盘文件名解耦，不加时间戳后缀、不截断 60 字符以保护分卷原名
+            string rawFileName = hasExplicitName
+                ? SanitizeFileName(explicitName)
+                : ExtractOriginalFileName(source);
+            displayName = string.IsNullOrWhiteSpace(rawFileName) ? "download" : rawFileName;
+            saveName = hasExplicitName ? SanitizeFileName(explicitName) : "";
+            taskDir = workDir;
+        }
+
         return new DownloadTaskItem
         {
+            TaskId = taskId,
             Source = source,
-            Name = baseName,
+            Name = displayName,
             SaveName = saveName,
+            HasExplicitSaveName = hasExplicitName,
             WorkDir = workDir,
-            TaskDir = Path.Combine(workDir, saveName),
+            TaskDir = taskDir,
+            EngineType = options.EngineMode == "DirectHttp" ? "DirectHttp"
+                : options.EngineMode == "Ytdlp" ? "Ytdlp"
+                : isHlsOrLocal ? "HlsDash" : "DirectHttp",
             Options = options
         };
+    }
+
+    private static bool IsLikelyHlsOrLocal(string source, string engineMode)
+    {
+        if (string.Equals(engineMode, "DirectHttp", StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.Equals(engineMode, "Ytdlp", StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.Equals(engineMode, "HlsDash", StringComparison.OrdinalIgnoreCase)) return true;
+        if (File.Exists(source)) return true;
+        if (Uri.TryCreate(source, UriKind.Absolute, out var uri))
+        {
+            string path = uri.AbsolutePath.ToLowerInvariant();
+            if (path.EndsWith(".m3u8") || path.EndsWith(".mpd") || path.Contains(".m3u8") || path.Contains(".mpd"))
+                return true;
+            return false;
+        }
+        return true;
+    }
+
+    private static string ExtractOriginalFileName(string source)
+    {
+        if (Uri.TryCreate(source, UriKind.Absolute, out var uri) &&
+            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+        {
+            string last = Uri.UnescapeDataString(Path.GetFileName(uri.AbsolutePath) ?? "");
+            string cleaned = SanitizeFileName(last);
+            if (!string.IsNullOrWhiteSpace(cleaned)) return cleaned;
+            return SanitizeFileName(uri.Host);
+        }
+        return SanitizeFileName(Path.GetFileName(source));
+    }
+
+    public static string SanitizeFileName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "";
+        name = name.Replace('/', '_').Replace('\\', '_');
+        foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
+        name = name.Replace('|', '_').Replace('?', '_').Replace('*', '_').Trim().Trim('.');
+        while (name.Contains("..", StringComparison.Ordinal))
+            name = name.Replace("..", "_", StringComparison.Ordinal);
+        return name;
     }
 
     private static string ExtractName(string source)
@@ -80,7 +148,9 @@ public sealed class DownloadQueueService
     private readonly object _sync = new();
     private readonly Queue<DownloadTaskItem> _pending = new();
     private readonly List<DownloadTaskItem> _running = new();
+    private readonly Dictionary<DownloadTaskItem, Task> _runningExecutions = new();
     private int _maxConcurrent = 2;
+    private volatile bool _shuttingDown;
 
     public Action<DownloadTaskItem> Changed { get; set; } = _ => { };
     public Action<DownloadTaskItem, string, bool> Line { get; set; } = (_, _, _) => { };
@@ -99,19 +169,41 @@ public sealed class DownloadQueueService
 
     public void Enqueue(DownloadTaskItem task)
     {
-        task.Core.LineReceived += (line, isError) => Line?.Invoke(task, line, isError);
-        task.Core.ProgressReceived += p => Progress?.Invoke(task, p);
-        lock (_sync) _pending.Enqueue(task);
+        if (_shuttingDown) return;
+        lock (_sync)
+        {
+            if (_running.Contains(task) || _pending.Contains(task))
+                return;
+            if (!task.QueueEventsBound)
+            {
+                task.Core.LineReceived += (line, isError) => Line?.Invoke(task, line, isError);
+                task.Core.ProgressReceived += p => Progress?.Invoke(task, p);
+                task.QueueEventsBound = true;
+            }
+            _pending.Enqueue(task);
+        }
         Changed?.Invoke(task);
         Pump();
     }
 
+    public void EnqueueResume(DownloadTaskItem task)
+    {
+        if (_shuttingDown || task == null) return;
+        task.Cancelled = false;
+        task.Failed = false;
+        task.Status = "排队中";
+        task.Speed = "";
+        task.Message = "准备续传...";
+        Enqueue(task);
+    }
+
     private void Pump()
     {
+        if (_shuttingDown) return;
         var toStart = new List<DownloadTaskItem>();
         lock (_sync)
         {
-            while (_running.Count < MaxConcurrent && _pending.Count > 0)
+            while (!_shuttingDown && _running.Count < MaxConcurrent && _pending.Count > 0)
             {
                 var task = _pending.Dequeue();
                 _running.Add(task);
@@ -120,7 +212,10 @@ public sealed class DownloadQueueService
         }
 
         foreach (var task in toStart)
-            _ = Run(task);
+        {
+            var exec = Run(task);
+            lock (_sync) _runningExecutions[task] = exec;
+        }
     }
 
     private async Task Run(DownloadTaskItem task)
@@ -142,7 +237,7 @@ public sealed class DownloadQueueService
             task.Status = "启动中";
             Changed?.Invoke(task);
 
-            code = await task.Core.StartAsync(task.Source, task.Options, task.SaveName);
+            code = await task.Core.StartAsync(task.Source, task.Options, task.SaveName, task.TaskId);
         }
         catch (Exception ex)
         {
@@ -153,7 +248,11 @@ public sealed class DownloadQueueService
         }
         finally
         {
-            lock (_sync) _running.Remove(task);
+            lock (_sync)
+            {
+                _running.Remove(task);
+                _runningExecutions.Remove(task);
+            }
             Changed?.Invoke(task);
             Pump();
         }
@@ -193,12 +292,29 @@ public sealed class DownloadQueueService
         }
     }
 
+    public async Task StopAllAndWaitAsync(TimeSpan timeout)
+    {
+        _shuttingDown = true;
+        Task[] activeExecs;
+        lock (_sync) activeExecs = _runningExecutions.Values.ToArray();
+        StopAll();
+        if (activeExecs.Length == 0) return;
+        try
+        {
+            await Task.WhenAny(Task.WhenAll(activeExecs), Task.Delay(timeout));
+        }
+        catch
+        {
+            // 退出阶段忽略取消或收尾异常
+        }
+    }
+
     public bool RemovePending(DownloadTaskItem task)
     {
         lock (_sync)
         {
             if (!_pending.Contains(task)) return false;
-            var keep = _pending.Where(x => !ReferenceEquals(x, task));
+            var keep = _pending.Where(x => !ReferenceEquals(x, task)).ToList();
             _pending.Clear();
             foreach (var x in keep) _pending.Enqueue(x);
             task.Cancelled = true;

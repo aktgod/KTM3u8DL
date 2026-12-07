@@ -202,9 +202,12 @@ public partial class SnifferView : UserControl
             var lines = new List<string> { "# Netscape HTTP Cookie File" };
             foreach (var c in cookies)
             {
-                string domain = c.Domain.StartsWith('.') ? c.Domain : "." + c.Domain;
+                // 严格保留 Host-Only 作用域：仅当浏览器 Cookie 原始域名以 '.' 开头时才允许子域匹配
+                bool includeSubdomains = !string.IsNullOrEmpty(c.Domain) && c.Domain.StartsWith('.');
+                string domain = c.Domain ?? "";
+                string subdomainFlag = includeSubdomains ? "TRUE" : "FALSE";
                 long exp = c.IsSession ? 0 : new DateTimeOffset(c.Expires).ToUnixTimeSeconds();
-                lines.Add($"{domain}\tTRUE\t{c.Path}\t{(c.IsSecure ? "TRUE" : "FALSE")}\t{exp}\t{c.Name}\t{c.Value}");
+                lines.Add($"{domain}\t{subdomainFlag}\t{c.Path}\t{(c.IsSecure ? "TRUE" : "FALSE")}\t{exp}\t{c.Name}\t{c.Value}");
             }
             File.WriteAllLines(path, lines);
             return path;

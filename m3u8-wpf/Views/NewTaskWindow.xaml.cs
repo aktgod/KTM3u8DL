@@ -35,8 +35,11 @@ public partial class NewTaskWindow : FluentWindow
         if (!string.IsNullOrWhiteSpace(initialUrl))
             TxtSource.Text = initialUrl;
         if (!string.IsNullOrWhiteSpace(initialName))
-            TxtCustomName.Text = Services.TaskFactory.SanitizeName(initialName);
+            TxtCustomName.Text = Services.TaskFactory.SanitizeFileName(initialName);
     }
+
+    private string SelectedEngineMode =>
+        (CmbEngineMode.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Tag?.ToString() ?? "Auto";
 
     private void TxtSource_PreviewDragOver(object sender, DragEventArgs e)
     {
@@ -107,6 +110,7 @@ public partial class NewTaskWindow : FluentWindow
             Proxy = TxtProxy.Text.Trim(),
             NoProxy = _settings.NoProxy,
             TimeOut = _settings.TimeOut,
+            EngineMode = SelectedEngineMode,
             CookieFile = ChkUseBrowserCookies.IsChecked == true ? _cookieFilePath : ""
         };
 
@@ -122,13 +126,14 @@ public partial class NewTaskWindow : FluentWindow
             }
 
             ProbePanel.Visibility = Visibility.Visible;
-            if (!string.IsNullOrWhiteSpace(res.Title) && string.IsNullOrWhiteSpace(TxtCustomName.Text))
+            if (res.EngineDetected != "DirectHttp" && !string.IsNullOrWhiteSpace(res.Title) && string.IsNullOrWhiteSpace(TxtCustomName.Text))
                 TxtCustomName.Text = Services.TaskFactory.SanitizeName(res.Title);
 
             if (res.EngineDetected == "DirectHttp")
             {
                 string sizeStr = res.FileSize > 0 ? M3u8Core.FormatFileSize(res.FileSize) : "未知大小";
-                TxtProbeSummary.Text = $"HTTP 直链媒体 · {sizeStr} · {(res.SegmentCount > 1 ? "支持多线程分块" : "单线程")}";
+                string titlePart = !string.IsNullOrWhiteSpace(res.Title) ? $"{res.Title} · " : "";
+                TxtProbeSummary.Text = $"HTTP 直链 · {titlePart}{sizeStr} · {(res.SegmentCount > 1 ? "支持多线程分块" : "单线程")}";
                 BadgeEncrypt.Content = "直链";
                 BadgeEncrypt.Appearance = ControlAppearance.Info;
             }
@@ -223,9 +228,15 @@ public partial class NewTaskWindow : FluentWindow
             }
         }
 
+        string baseWorkDir = string.IsNullOrWhiteSpace(TxtWorkDir.Text) ? _settings.WorkDir : TxtWorkDir.Text.Trim();
+        string subFolder = Services.TaskFactory.SanitizeFileName(TxtSubFolder.Text.Trim());
+        string targetWorkDir = string.IsNullOrWhiteSpace(subFolder)
+            ? baseWorkDir
+            : Path.Combine(baseWorkDir, subFolder);
+
         var options = new TaskOptions
         {
-            WorkDir = string.IsNullOrWhiteSpace(TxtWorkDir.Text) ? _settings.WorkDir : TxtWorkDir.Text.Trim(),
+            WorkDir = targetWorkDir,
             Headers = TxtHeaders.Text.Trim(),
             Proxy = TxtProxy.Text.Trim(),
             MaxThreads = int.TryParse(_settings.MaxThreads, out int mx) ? Math.Max(1, mx) : 32,
@@ -243,8 +254,13 @@ public partial class NewTaskWindow : FluentWindow
             DisableDate = _settings.DisableDate,
             DisableCheck = _settings.DisableCheck,
             AutoSalvage = _settings.AutoSalvage,
+            EngineMode = SelectedEngineMode,
             FormatId = selectedFormatId,
             CookieFile = ChkUseBrowserCookies.IsChecked == true ? _cookieFilePath : "",
+            DirectHttpMaxConcurrency = Math.Clamp(_settings.DirectHttpMaxConcurrency, 1, 32),
+            HlsVodMaxConcurrency = Math.Clamp(_settings.HlsVodMaxConcurrency, 1, 32),
+            YtdlpConcurrentFragments = Math.Clamp(_settings.YtdlpConcurrentFragments, 1, 16),
+            YtdlpSpeedLimitBytesPerSecond = _settings.YtdlpSpeedLimitKBps > 0 ? _settings.YtdlpSpeedLimitKBps * 1024L : 0L,
             GapPolicy = _settings.GapPolicy switch
             {
                 "Conservative" => GapPolicy.Conservative,
@@ -261,6 +277,8 @@ public partial class NewTaskWindow : FluentWindow
             if (lines.Count == 1 && _lastProbe?.Success == true)
             {
                 task.EngineType = _lastProbe.EngineDetected;
+                if (_lastProbe.EngineDetected == "DirectHttp" && !task.HasExplicitSaveName && !string.IsNullOrWhiteSpace(_lastProbe.Title))
+                    task.Name = _lastProbe.Title;
                 if (CmbVariants.SelectedItem is StreamVariant v && !string.IsNullOrWhiteSpace(v.Resolution))
                     task.ResolutionTag = v.Resolution;
                 if (_lastProbe.TotalDuration > 0)

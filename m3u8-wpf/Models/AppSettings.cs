@@ -15,6 +15,15 @@ public class AppSettings
     public string TimeOut { get; set; } = "10";
     public int Concurrency { get; set; } = 2;
 
+    // 分引擎并发与全局调度配置
+    public int DirectHttpMaxConcurrency { get; set; } = 8;
+    public int HlsVodMaxConcurrency { get; set; } = 16;
+    public int YtdlpConcurrentFragments { get; set; } = 4;
+    public int GlobalMaxConcurrentRequests { get; set; } = 16;
+    public int PerHostMaxConcurrentRequests { get; set; } = 8;
+    public long GlobalSpeedLimitKBps { get; set; } = 0;
+    public long YtdlpSpeedLimitKBps { get; set; } = 0;
+
     public bool BinaryMerge { get; set; }
     public bool NoMerge { get; set; }
     public bool DeleteTemp { get; set; }

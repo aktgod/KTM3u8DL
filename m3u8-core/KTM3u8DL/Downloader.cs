@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -67,6 +68,76 @@ namespace KTM3u8Downloader
         //WebClient client = new WebClient();
 
 
+        internal long DownloadVod(HttpClient client, DownloadMetrics metrics, CancellationToken ct, Action started)
+        {
+            string finalPath = Path.ChangeExtension(SavePath, ".ts");
+            if (File.Exists(finalPath))
+            {
+                started();
+                return 0;
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(SavePath));
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                if (Uri.TryCreate(FileUrl, UriKind.Absolute, out var uri) && uri.IsFile)
+                {
+                    started();
+                    using var input = File.OpenRead(uri.LocalPath);
+                    using var output = new FileStream(SavePath, FileMode.CreateNew, FileAccess.Write);
+                    if (ExpectByte == -1)
+                        input.CopyToAsync(output, ct).GetAwaiter().GetResult();
+                    else
+                    {
+                        if (StartByte < 0 || ExpectByte <= 0 || StartByte > input.Length - ExpectByte)
+                            throw new InvalidDataException("本地媒体片段的字节范围无效。");
+                        input.Position = StartByte;
+                        var buffer = new byte[64 * 1024];
+                        for (long remaining = ExpectByte; remaining > 0;)
+                        {
+                            int count = (int)Math.Min(buffer.Length, remaining);
+                            input.ReadExactlyAsync(buffer.AsMemory(0, count), ct).AsTask().GetAwaiter().GetResult();
+                            output.Write(buffer, 0, count);
+                            remaining -= count;
+                        }
+                    }
+                }
+                else
+                    Global.HttpDownloadFile(client, FileUrl, SavePath, TimeOut, Headers, StartByte, ExpectByte, metrics, ct, started);
+
+                if (EnableChaCha20)
+                {
+                    byte[] clear = Decrypter.CHACHA20Decrypt(File.ReadAllBytes(SavePath),
+                        Convert.FromBase64String(ChaCha20KeyBase64), Convert.FromBase64String(ChaCha20NonceBase64));
+                    File.WriteAllBytes(SavePath, clear);
+                }
+                else if (Method == "AES-128")
+                {
+                    var keyBytes = Convert.FromBase64String(Key);
+                    var ivBytes = Decrypter.HexStringToBytes(Iv);
+                    byte[] clear = FileUrl.Contains(".51cto.com/")
+                        ? Decrypter.AES128Decrypt(SavePath, keyBytes, ivBytes, System.Security.Cryptography.CipherMode.ECB)
+                        : Decrypter.AES128Decrypt(SavePath, keyBytes, ivBytes);
+                    File.WriteAllBytes(SavePath, clear);
+                }
+                else if (Method != "NONE" && !Method.Contains("NOTSUPPORTED"))
+                    throw new InvalidDataException("媒体片段使用了不支持的加密方式。");
+
+                ct.ThrowIfCancellationRequested();
+                long length = new FileInfo(SavePath).Length;
+                if (length == 0)
+                    throw new InvalidDataException("媒体片段为空。");
+                File.Move(SavePath, finalPath);
+                return length;
+            }
+            finally
+            {
+                try { File.Delete(SavePath); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+
         public void Down()
         {
             try
@@ -125,123 +196,6 @@ namespace KTM3u8Downloader
                         LOGGER.PrintLine(strings.recordLimitReached, LOGGER.Warning);
                         LOGGER.WriteLine(strings.recordLimitReached);
                         CoreHost.Exit(0); //正常退出
-                    }
-                    return;
-                }
-                //点播下载
-                else
-                {
-                    if (!Directory.Exists(Path.GetDirectoryName(SavePath)))
-                        Directory.CreateDirectory(Path.GetDirectoryName(SavePath)); //新建文件夹  
-                    //是否存在文件，存在则不下载
-                    if (File.Exists(Path.GetDirectoryName(savePath) + "\\" + Path.GetFileNameWithoutExtension(savePath) + ".ts"))
-                    {
-                        Global.BYTEDOWN++; //防止被速度监控程序杀死
-                        //Console.WriteLine("Exists " + Path.GetFileNameWithoutExtension(savePath) + ".ts");
-                        return;
-                    }
-                    //Console.WriteLine("开始下载 " + fileUrl);
-                    //本地文件
-                    if (fileUrl.StartsWith("file:"))
-                    {
-                        Uri t = new Uri(fileUrl);
-                        fileUrl = t.LocalPath;
-                        if (File.Exists(fileUrl))
-                        {
-                            if (ExpectByte == -1)  //没有RANGE
-                            {
-                                FileInfo fi = new FileInfo(fileUrl);
-                                fi.CopyTo(savePath);
-                                Global.BYTEDOWN += fi.Length;
-                            }
-                            else
-                            {
-                                FileStream stream = new FileInfo(fileUrl).OpenRead();
-                                //seek文件
-                                stream.Seek(StartByte, SeekOrigin.Begin);
-                                Byte[] buffer = new Byte[ExpectByte];
-                                //从流中读取字节块并将该数据写入给定缓冲区buffer中
-                                stream.Read(buffer, 0, Convert.ToInt32(buffer.Length));
-                                stream.Close();
-                                //写出文件
-                                MemoryStream m = new MemoryStream(buffer);
-                                FileStream fs = new FileStream(savePath, FileMode.OpenOrCreate);
-                                m.WriteTo(fs);
-                                m.Close();
-                                fs.Close();
-                                m = null;
-                                fs = null;
-                            }
-                        }
-                    }
-                    else
-                    {
-                        //下载
-                        Global.HttpDownloadFile(fileUrl, savePath, TimeOut, Headers, StartByte, ExpectByte);
-                    }
-                }
-                if (File.Exists(savePath) && Global.ShouldStop == false) 
-                {
-                    FileInfo fi = new FileInfo(savePath);
-                    if (File.Exists(fi.FullName) && EnableChaCha20)
-                    {
-                        byte[] decryptBuff = Decrypter.CHACHA20Decrypt(File.ReadAllBytes(fi.FullName), Convert.FromBase64String(ChaCha20KeyBase64), Convert.FromBase64String(ChaCha20NonceBase64));
-                        FileStream fs = new FileStream(Path.GetDirectoryName(SavePath) + "\\" + Path.GetFileNameWithoutExtension(SavePath) + ".ts", FileMode.Create);
-                        fs.Write(decryptBuff, 0, decryptBuff.Length);
-                        fs.Close();
-                        DownloadManager.DownloadedSize += fi.Length;
-                        fi.Delete();
-                    }
-                    else if (Method == "NONE" || Method.Contains("NOTSUPPORTED"))
-                    {
-                        fi.MoveTo(Path.GetDirectoryName(SavePath) + "\\" + Path.GetFileNameWithoutExtension(SavePath) + ".ts");
-                        DownloadManager.DownloadedSize += fi.Length;
-                        //Console.WriteLine(Path.GetFileNameWithoutExtension(savePath) + " Completed.");
-                    }
-                    else if (File.Exists(fi.FullName)
-                        && Method == "AES-128") 
-                    {
-                        //解密
-                        try
-                        {
-                            byte[] decryptBuff = null;
-                            if(fileUrl.Contains(".51cto.com/")) //使用AES-128-ECB模式解密
-                            {
-                                decryptBuff = Decrypter.AES128Decrypt(
-                                    fi.FullName,
-                                    Convert.FromBase64String(Key),
-                                    Decrypter.HexStringToBytes(Iv),
-                                    System.Security.Cryptography.CipherMode.ECB
-                                    );
-                            }
-                            else
-                            {
-                                decryptBuff = Decrypter.AES128Decrypt(
-                                    fi.FullName,
-                                    Convert.FromBase64String(Key),
-                                    Decrypter.HexStringToBytes(Iv)
-                                    );
-                            }
-                            FileStream fs = new FileStream(Path.GetDirectoryName(savePath) + "\\" + Path.GetFileNameWithoutExtension(savePath) + ".ts", FileMode.Create);
-                            fs.Write(decryptBuff, 0, decryptBuff.Length);
-                            fs.Close();
-                            DownloadManager.DownloadedSize += fi.Length;
-                            fi.Delete();
-                            //Console.WriteLine(Path.GetFileNameWithoutExtension(savePath) + " Completed & Decrypted.");
-                        }
-                        catch (Exception ex)
-                        {
-                            LOGGER.PrintLine(ex.Message, LOGGER.Error);
-                            LOGGER.WriteLineError(ex.Message);
-                            Thread.Sleep(3000);
-                            CoreHost.Exit(-1);
-                        }
-                    }
-                    else
-                    {
-                        LOGGER.WriteLineError(strings.SomethingWasWrong);
-                        LOGGER.PrintLine(strings.SomethingWasWrong, LOGGER.Error);
-                        return;
                     }
                     return;
                 }

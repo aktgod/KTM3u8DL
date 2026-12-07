@@ -1,16 +1,27 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using KTM3u8DL.Models;
 using KTM3u8Downloader;
 
 namespace KTM3u8DL.Services;
 
 /// <summary>
-/// P0 任务历史持久化：保存在配置目录 tasks_history.json，重启后恢复已完成/未完成记录。
+/// P0 任务历史持久化：原子落盘至配置目录 tasks_history.json，脱敏敏感凭证，重启后恢复断点状态。
 /// </summary>
 public static class TaskHistoryService
 {
     private static readonly string HistoryPath = Path.Combine(AppPaths.ConfigDir, "tasks_history.json");
+    private static readonly object _ioLock = new();
+
+    private static readonly HashSet<string> SensitiveHeaderNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Authorization", "Cookie", "Proxy-Authorization", "X-Api-Key", "X-Auth-Token", "Token"
+    };
+
+    private static readonly Regex SensitiveQueryRegex = new(
+        @"(?<=[?&])(token|access_token|auth|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|apikey|api_key|key|expires_sig)=([^&#]*)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public static List<DownloadTaskItem> Load()
     {
@@ -25,24 +36,49 @@ public static class TaskHistoryService
             foreach (var r in records)
             {
                 if (r.Id > maxId) maxId = r.Id;
-                // 若上次退出时任务仍处于运行中，重启后统一标记为已停止（可随时手动兜底合并或重试）
+                string taskId = string.IsNullOrWhiteSpace(r.TaskId)
+                    ? Guid.NewGuid().ToString("N")[..16]
+                    : r.TaskId;
+                string engineType = string.IsNullOrWhiteSpace(r.EngineType) ? "HlsDash" : r.EngineType;
+                bool hasCheckpoint = engineType == "DirectHttp"
+                    && !string.IsNullOrWhiteSpace(r.WorkDir)
+                    && M3u8Core.HasDirectHttpCheckpoint(r.WorkDir, taskId);
+                bool canResume = hasCheckpoint && r.Status != "成功";
+
                 string status = r.Status is "排队中" or "启动中" or "解析中" or "下载中" or "合并中" or "兜底合并中" or "手动合并中"
-                    ? "已停止"
-                    : r.Status;
+                    ? (canResume ? "已暂停" : "已停止")
+                    : (r.Status == "已暂停" && !canResume ? "已停止" : r.Status);
+
+                string message = r.Message;
+                if (canResume && status == "已暂停")
+                {
+                    message = r.SourceRedacted
+                        ? "已保留断点（含签名链接已脱敏，请点「更新链接」继续）"
+                        : "已保留断点（可点击「继续」恢复下载）";
+                }
+                else if (status == "已停止" && r.Status != "已停止")
+                {
+                    message = "上次未完成（可手动兜底合并或重试）";
+                }
 
                 result.Add(new DownloadTaskItem
                 {
                     Id = r.Id,
+                    TaskId = taskId,
                     Source = r.Source,
                     Name = r.Name,
                     SaveName = r.SaveName,
+                    HasExplicitSaveName = r.HasExplicitSaveName,
+                    SourceRedacted = r.SourceRedacted,
                     TaskDir = r.TaskDir,
                     WorkDir = r.WorkDir,
                     Status = status,
+                    EngineType = engineType,
+                    CanResume = canResume,
                     Expected = r.Expected,
                     Done = r.Done,
                     ProgressPercent = r.ProgressPercent,
-                    Message = status == "已停止" && r.Status != "已停止" ? "上次未完成（可手动兜底合并或重试）" : r.Message,
+                    Message = message,
                     OutputFilePath = r.OutputFilePath,
                     ResolutionTag = r.ResolutionTag,
                     DurationText = r.DurationText,
@@ -67,31 +103,110 @@ public static class TaskHistoryService
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                 Directory.CreateDirectory(dir);
 
-            var records = items.Select(t => new TaskHistoryRecord
+            var records = items.Select(t =>
             {
-                Id = t.Id,
-                Source = t.Source,
-                Name = t.Name,
-                SaveName = t.SaveName,
-                TaskDir = t.TaskDir,
-                WorkDir = t.WorkDir,
-                Status = t.Status,
-                Expected = t.Expected,
-                Done = t.Done,
-                ProgressPercent = t.ProgressPercent,
-                Message = t.Message,
-                OutputFilePath = t.OutputFilePath,
-                ResolutionTag = t.ResolutionTag,
-                DurationText = t.DurationText,
-                AddedAt = t.AddedAt,
-                Options = t.Options
+                string sanitizedSource = RedactSignedUrl(t.Source, out bool urlRedacted);
+                return new TaskHistoryRecord
+                {
+                    Id = t.Id,
+                    TaskId = t.TaskId,
+                    Source = sanitizedSource,
+                    Name = t.Name,
+                    SaveName = t.SaveName,
+                    HasExplicitSaveName = t.HasExplicitSaveName,
+                    SourceRedacted = t.SourceRedacted || urlRedacted,
+                    TaskDir = t.TaskDir,
+                    WorkDir = t.WorkDir,
+                    Status = t.Status,
+                    EngineType = t.EngineType,
+                    CanResume = t.CanResume,
+                    Expected = t.Expected,
+                    Done = t.Done,
+                    ProgressPercent = t.ProgressPercent,
+                    Message = t.Message,
+                    OutputFilePath = t.OutputFilePath,
+                    ResolutionTag = t.ResolutionTag,
+                    DurationText = t.DurationText,
+                    AddedAt = t.AddedAt,
+                    Options = CloneSanitizedOptions(t.Options)
+                };
             }).ToList();
 
-            File.WriteAllText(HistoryPath, JsonSerializer.Serialize(records, new JsonSerializerOptions { WriteIndented = true }));
+            string json = JsonSerializer.Serialize(records, new JsonSerializerOptions { WriteIndented = true });
+            lock (_ioLock)
+            {
+                string tmp = HistoryPath + ".tmp";
+                File.WriteAllText(tmp, json);
+                File.Move(tmp, HistoryPath, overwrite: true);
+            }
         }
         catch
         {
             // 忽略保存异常
         }
+    }
+
+    private static string RedactSignedUrl(string url, out bool redacted)
+    {
+        redacted = false;
+        if (string.IsNullOrWhiteSpace(url)) return url ?? "";
+        if (!SensitiveQueryRegex.IsMatch(url)) return url;
+        redacted = true;
+        return SensitiveQueryRegex.Replace(url, "$1=***");
+    }
+
+    private static TaskOptions CloneSanitizedOptions(TaskOptions src)
+    {
+        if (src == null) return new TaskOptions();
+        return new TaskOptions
+        {
+            WorkDir = src.WorkDir,
+            Headers = SanitizeHeaders(src.Headers),
+            Proxy = src.Proxy,
+            MaxThreads = src.MaxThreads,
+            MinThreads = src.MinThreads,
+            RetryCount = src.RetryCount,
+            TimeoutSeconds = src.TimeoutSeconds,
+            Concurrency = src.Concurrency,
+            BinaryMerge = src.BinaryMerge,
+            NoMerge = src.NoMerge,
+            DeleteTemp = src.DeleteTemp,
+            NoProxy = src.NoProxy,
+            AudioOnly = src.AudioOnly,
+            ParseOnly = src.ParseOnly,
+            FastStart = src.FastStart,
+            DisableDate = src.DisableDate,
+            DisableCheck = src.DisableCheck,
+            AutoSalvage = src.AutoSalvage,
+            GapPolicy = src.GapPolicy,
+            EngineMode = src.EngineMode,
+            FormatId = src.FormatId,
+            CookieFile = src.CookieFile,
+            DirectHttpMaxConcurrency = src.DirectHttpMaxConcurrency,
+            HlsVodMaxConcurrency = src.HlsVodMaxConcurrency,
+            YtdlpConcurrentFragments = src.YtdlpConcurrentFragments,
+            YtdlpSpeedLimitBytesPerSecond = src.YtdlpSpeedLimitBytesPerSecond
+        };
+    }
+
+    private static string SanitizeHeaders(string headers)
+    {
+        if (string.IsNullOrWhiteSpace(headers)) return "";
+        var parts = headers.Split('|', StringSplitOptions.RemoveEmptyEntries);
+        var kept = new List<string>(parts.Length);
+        foreach (var raw in parts)
+        {
+            int idx = raw.IndexOf(':');
+            if (idx <= 0)
+            {
+                kept.Add(raw);
+                continue;
+            }
+            string key = raw[..idx].Trim();
+            if (SensitiveHeaderNames.Contains(key))
+                continue;
+            kept.Add(raw.Trim());
+        }
+        return string.Join("|", kept);
     }
 }

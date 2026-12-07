@@ -1,4 +1,4 @@
-﻿using CommandLine;
+using CommandLine;
 using CommandLine.Text;
 using System;
 using System.Collections.Generic;
@@ -30,6 +30,8 @@ namespace KTM3u8Downloader
 
         [Option("minThreads", Default = 16U, HelpText = "Help_minThreads", ResourceType = typeof(strings))]
         public uint MinThreads { get; set; }
+
+        internal int? HlsVodMaxConcurrency { get; set; }
 
         [Option("retryCount", Default = 15U, HelpText = "Help_retryCount", ResourceType = typeof(strings))]
         public uint RetryCount { get; set; }

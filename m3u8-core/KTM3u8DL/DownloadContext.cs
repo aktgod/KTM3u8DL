@@ -89,6 +89,8 @@ namespace KTM3u8Downloader
 
         // ---- 阶段 2 新增：进度事件与取消 ----
         public IProgress<CoreProgress> ProgressSink;
+        public DownloadMetrics VodMetrics;
+        public string VodStage = "";
         public Action<string, int> LogSink;
         public CancellationToken CancellationToken;
         public CoreRunMode Mode = CoreRunMode.Cli;
@@ -113,6 +115,8 @@ namespace KTM3u8Downloader
     /// <summary>结构化进度快照。</summary>
     public sealed class CoreProgress
     {
+        /// <summary>直链探测或发布时确定的落盘文件名。</summary>
+        public string FileName { get; set; } = "";
         public string TaskId { get; set; } = "";
         public int Downloaded { get; set; }
         public int Total { get; set; }
@@ -122,6 +126,14 @@ namespace KTM3u8Downloader
         public bool IsCanceled { get; set; }
         public long BytesDownloaded { get; set; }
         public long TotalBytes { get; set; }
+        public string Engine { get; set; } = "";
+        public int? ActiveRequests { get; set; }
+        public int? EffectiveConcurrency { get; set; }
+        public long? BytesPerSecond { get; set; }
+        public int? PendingChunks { get; set; }
+        public int? RetryingChunks { get; set; }
+        public int? FailedChunks { get; set; }
+        public string LastError { get; set; } = "";
     }
 
     /// <summary>

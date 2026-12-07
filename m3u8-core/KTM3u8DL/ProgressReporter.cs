@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -37,7 +37,9 @@ namespace KTM3u8Downloader
                 var ctx = DownloadContext.Current;
                 if (ctx.ProgressSink != null)
                 {
-                    ctx.ProgressSink.Report(ParseProgress(ctx, progress, speed));
+                    var snapshot = ParseProgress(ctx, ProgressReporter.progress, ProgressReporter.speed);
+                    snapshot.Stage = ctx.VodStage;
+                    ctx.ProgressSink.Report(ctx.VodMetrics?.Apply(snapshot) ?? snapshot);
                     return;
                 }
                 Console.Write("\r" + print + "\r");

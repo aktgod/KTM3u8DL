@@ -400,20 +400,22 @@ namespace KTM3u8Downloader.NetCore
                 //点播
                 if (isVOD == true)
                 {
-                    ServicePointManager.DefaultConnectionLimit = 10000;
+
                     DownloadManager md = new DownloadManager();
                     md.DownDir = parser.DownDir;
                     md.Headers = reqHeaders;
-                    md.Threads = Environment.ProcessorCount;
-                    if (md.Threads > o.MaxThreads)
-                        md.Threads = (int)o.MaxThreads;
-                    if (md.Threads < o.MinThreads)
-                        md.Threads = (int)o.MinThreads;
-                    if (File.Exists("minT.txt"))
+                    if (o.HlsVodMaxConcurrency is int vodConcurrency)
+                        md.Threads = Math.Clamp(vodConcurrency, 1, 32);
+                    else
                     {
-                        int t = Convert.ToInt32(File.ReadAllText("minT.txt"));
-                        if (md.Threads <= t)
-                            md.Threads = t;
+                        md.Threads = Environment.ProcessorCount;
+                        if (md.Threads > o.MaxThreads)
+                            md.Threads = (int)o.MaxThreads;
+                        if (md.Threads < o.MinThreads)
+                            md.Threads = (int)o.MinThreads;
+                        if (File.Exists("minT.txt"))
+                            md.Threads = Math.Max(md.Threads, Convert.ToInt32(File.ReadAllText("minT.txt")));
+                        md.Threads = Math.Max(1, md.Threads);
                     }
                     md.TimeOut = (int)(o.TimeOut * 1000);
                     md.NoMerge = o.NoMerge;
@@ -424,6 +426,8 @@ namespace KTM3u8Downloader.NetCore
                     md.MuxSetJson = muxSetJson;
                     md.MuxFastStart = o.EnableMuxFastStart;
                     md.DoDownload();
+                    if (DownloadContext.Current.CancellationToken.IsCancellationRequested)
+                        return -2;
                 }
                 //直播
                 if (isVOD == false)

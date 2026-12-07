@@ -25,6 +25,8 @@ public partial class MainWindow : FluentWindow
     private readonly DispatcherTimer _timer;
     private AppSettings _settings;
     private string _currentFilter = "All"; // All, Active, Done, Settings
+    private bool _closingCompleted;
+    private bool _closingInProgress;
 
     public MainWindow()
     {
@@ -170,6 +172,10 @@ public partial class MainWindow : FluentWindow
             DisableCheck = _settings.DisableCheck,
             AutoSalvage = _settings.AutoSalvage,
             CookieFile = cookiePath,
+            DirectHttpMaxConcurrency = Math.Clamp(_settings.DirectHttpMaxConcurrency, 1, 32),
+            HlsVodMaxConcurrency = Math.Clamp(_settings.HlsVodMaxConcurrency, 1, 32),
+            YtdlpConcurrentFragments = Math.Clamp(_settings.YtdlpConcurrentFragments, 1, 16),
+            YtdlpSpeedLimitBytesPerSecond = _settings.YtdlpSpeedLimitKBps > 0 ? _settings.YtdlpSpeedLimitKBps * 1024L : 0L,
             GapPolicy = _settings.GapPolicy switch
             {
                 "Conservative" => GapPolicy.Conservative,
@@ -294,13 +300,83 @@ public partial class MainWindow : FluentWindow
         UpdateSummary();
     }
 
+    private void BtnTaskResume_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
+        if (!task.CanResumeNow) return;
+        _queue.EnqueueResume(task);
+        TaskHistoryService.Save(_tasks);
+        UpdateSummary();
+    }
+
+    private void BtnTaskUpdateUrl_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
+        if (task.IsActive) return;
+
+        string newUrl = PromptTextInput(
+            "更新下载链接并续传",
+            "粘贴新的直链下载地址（校验资源一致后将自动续传已下载进度）：",
+            task.SourceRedacted ? "" : task.Source);
+        if (string.IsNullOrWhiteSpace(newUrl)) return;
+
+        task.Source = newUrl.Trim();
+        task.SourceRedacted = false;
+        _queue.EnqueueResume(task);
+        TaskHistoryService.Save(_tasks);
+        UpdateSummary();
+    }
+
+    private string PromptTextInput(string title, string prompt, string defaultText)
+    {
+        var input = new System.Windows.Controls.TextBox
+        {
+            Text = defaultText ?? "",
+            Margin = new Thickness(0, 8, 0, 14),
+            Padding = new Thickness(8, 6, 8, 6)
+        };
+        var okBtn = new System.Windows.Controls.Button { Content = "确定并续传", Width = 100, IsDefault = true, Margin = new Thickness(0, 0, 8, 0) };
+        var cancelBtn = new System.Windows.Controls.Button { Content = "取消", Width = 80, IsCancel = true };
+        var btnRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        btnRow.Children.Add(okBtn);
+        btnRow.Children.Add(cancelBtn);
+
+        var root = new StackPanel { Margin = new Thickness(16) };
+        root.Children.Add(new System.Windows.Controls.TextBlock { Text = prompt, TextWrapping = TextWrapping.Wrap });
+        root.Children.Add(input);
+        root.Children.Add(btnRow);
+
+        var dlg = new Window
+        {
+            Title = title,
+            Width = 540,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Owner = this,
+            Content = root
+        };
+        okBtn.Click += (_, _) => { dlg.DialogResult = true; dlg.Close(); };
+        return dlg.ShowDialog() == true ? input.Text : null;
+    }
+
     private void BtnTaskRetry_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
         if (!task.IsFinished) return;
 
+        if (task.SourceRedacted)
+        {
+            BtnTaskUpdateUrl_Click(sender, e);
+            return;
+        }
+
+        if (task.CanResume)
+            M3u8Core.CleanupDirectHttpState(task.WorkDir, task.TaskId);
+
         _tasks.Remove(task);
-        var next = Services.TaskFactory.Create(task.Source, task.Options, task.Name);
+        string explicitName = task.HasExplicitSaveName ? task.SaveName : null;
+        var next = Services.TaskFactory.Create(task.Source, task.Options, explicitName);
         next.ResolutionTag = task.ResolutionTag;
         next.DurationText = task.DurationText;
         next.Message = "重新入队";
@@ -364,6 +440,19 @@ public partial class MainWindow : FluentWindow
     {
         if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
         if (!task.IsFinished || _queue.IsRunning(task)) return;
+
+        if (task.CanResume || M3u8Core.HasDirectHttpCheckpoint(task.WorkDir, task.TaskId))
+        {
+            var ans = System.Windows.MessageBox.Show(
+                "该任务本地留有未完成的断点临时文件，是否一并清理？\n选「是」清理临时文件并移除记录；选「否」仅移除记录；选「取消」放弃删除。",
+                "删除任务",
+                System.Windows.MessageBoxButton.YesNoCancel,
+                System.Windows.MessageBoxImage.Question);
+            if (ans == System.Windows.MessageBoxResult.Cancel) return;
+            if (ans == System.Windows.MessageBoxResult.Yes)
+                M3u8Core.CleanupDirectHttpState(task.WorkDir, task.TaskId);
+        }
+
         _tasks.Remove(task);
         TaskHistoryService.Save(_tasks);
         UpdateSummary();
@@ -420,9 +509,15 @@ public partial class MainWindow : FluentWindow
 
         if (task.Status == "启动中") task.Status = "下载中";
 
+        if (!string.IsNullOrWhiteSpace(p.Engine))
+            task.EngineType = p.Engine;
+        if (!string.IsNullOrWhiteSpace(p.FileName) && !task.HasExplicitSaveName)
+            task.Name = p.FileName;
+
         if (p.BytesDownloaded > 0)
         {
-            task.EngineType = "DirectHttp";
+            if (string.IsNullOrWhiteSpace(p.Engine))
+                task.EngineType = "DirectHttp";
             string doneStr = M3u8Core.FormatFileSize(p.BytesDownloaded);
             string totalStr = p.TotalBytes > 0 ? M3u8Core.FormatFileSize(p.TotalBytes) : "未知";
             task.ProgressTextOverride = $"{doneStr} / {totalStr}";
@@ -438,8 +533,35 @@ public partial class MainWindow : FluentWindow
                 task.ProgressPercent = Math.Clamp(p.Percent, 0, 100);
         }
 
-        if (!string.IsNullOrWhiteSpace(p.Speed))
+        if (p.BytesPerSecond.HasValue && p.BytesPerSecond.Value > 0)
+            task.Speed = M3u8Core.FormatFileSize(p.BytesPerSecond.Value) + "/s";
+        else if (!string.IsNullOrWhiteSpace(p.Speed))
             task.Speed = p.Speed;
+
+        var infoParts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(p.Engine))
+            infoParts.Add(p.Engine);
+        if (p.ActiveRequests.HasValue && p.EffectiveConcurrency.HasValue)
+            infoParts.Add($"并发 {p.ActiveRequests.Value}/{p.EffectiveConcurrency.Value}");
+        else if (p.ActiveRequests.HasValue)
+            infoParts.Add($"活跃 {p.ActiveRequests.Value}");
+        if (p.RetryingChunks is > 0)
+            infoParts.Add($"重试 {p.RetryingChunks.Value}");
+        if (p.FailedChunks is > 0)
+            infoParts.Add($"失败 {p.FailedChunks.Value}");
+        task.ThreadInfo = infoParts.Count > 0 ? string.Join(" · ", infoParts) : "";
+
+        if (!string.IsNullOrWhiteSpace(p.LastError))
+        {
+            task.LastError = p.LastError;
+            if (p.RetryingChunks is > 0)
+                task.Message = $"重试中 ({p.RetryingChunks}): {p.LastError}";
+        }
+        else if (!string.IsNullOrWhiteSpace(p.Stage))
+        {
+            if (p.Stage.Contains("限速"))
+                task.Message = "限速等待中...";
+        }
     }
 
     private async Task OnTaskFinished(DownloadTaskItem task, int code)
@@ -460,31 +582,47 @@ public partial class MainWindow : FluentWindow
                 return;
             }
 
+            var lastRes = task.Core.LastResult;
+            if (!string.IsNullOrWhiteSpace(lastRes?.EngineUsed))
+                task.EngineType = lastRes.EngineUsed;
+
+            bool hasCheckpoint = lastRes?.CanResume == true
+                || (task.EngineType == "DirectHttp" && M3u8Core.HasDirectHttpCheckpoint(task.WorkDir, task.TaskId));
+
             if (task.Cancelled)
             {
-                task.Status = "已停止";
+                task.CanResume = hasCheckpoint;
+                task.Status = hasCheckpoint ? "已暂停" : "已停止";
                 task.Speed = "";
-                task.Message = "已停止，已下分片保留在任务目录（可随时点击兜底合并）";
-                AppendGlobalLog($"[{task.Id}] >>> 已停止，片段保留在 {task.TaskDir}");
+                task.Message = hasCheckpoint
+                    ? "已暂停，断点已保存（可随时点击「继续」恢复）"
+                    : "已停止，已下分片保留在任务目录（可随时点击兜底合并）";
+                AppendGlobalLog($"[{task.Id}] >>> {(hasCheckpoint ? "已暂停，断点已保留" : $"已停止，片段保留在 {task.TaskDir}")}");
                 TaskHistoryService.Save(_tasks);
                 UpdateSummary();
                 return;
             }
 
-            var lastRes = task.Core.LastResult;
-            if (!string.IsNullOrWhiteSpace(lastRes?.EngineUsed))
-                task.EngineType = lastRes.EngineUsed;
-
             if (code != 0 || task.Failed)
             {
+                task.CanResume = hasCheckpoint;
                 task.Status = "失败";
                 task.Speed = "";
-                task.Message = !string.IsNullOrWhiteSpace(lastRes?.Message)
-                    ? lastRes.Message
-                    : $"退出码 {code}，片段目录: {task.TaskDir}";
+                if (lastRes?.IsDiskFullError == true)
+                {
+                    task.Message = hasCheckpoint
+                        ? "磁盘空间不足或写入失败（断点已保留，清理空间后可继续）"
+                        : (!string.IsNullOrWhiteSpace(lastRes.Message) ? lastRes.Message : "磁盘空间不足或写入失败");
+                }
+                else
+                {
+                    task.Message = !string.IsNullOrWhiteSpace(lastRes?.Message)
+                        ? lastRes.Message
+                        : $"退出码 {code}，片段目录: {task.TaskDir}";
+                }
                 AppendGlobalLog($"[{task.Id}] >>> 下载失败，退出码 {code}");
 
-                if (task.EngineType == "HlsDash" && task.Options.AutoSalvage && File.Exists(Path.Combine(task.TaskDir, "meta.json")))
+                if (task.EngineType is "HlsDash" or "HlsVod" && task.Options.AutoSalvage && File.Exists(Path.Combine(task.TaskDir, "meta.json")))
                 {
                     await RunSalvageAsync(task, manual: false);
                 }
@@ -496,6 +634,7 @@ public partial class MainWindow : FluentWindow
                 return;
             }
 
+            task.CanResume = false;
             task.Status = "成功";
             task.Speed = "";
             task.ProgressPercent = 100;
@@ -646,6 +785,15 @@ public partial class MainWindow : FluentWindow
         SetProxy.Text = _settings.Proxy;
         SetHeaders.Text = _settings.Headers;
 
+        SetDirectHttpConcurrency.Text = _settings.DirectHttpMaxConcurrency.ToString();
+        SetHlsVodConcurrency.Text = _settings.HlsVodMaxConcurrency.ToString();
+        SetYtdlpFragments.Text = _settings.YtdlpConcurrentFragments.ToString();
+        SetGlobalMaxRequests.Text = _settings.GlobalMaxConcurrentRequests.ToString();
+        SetPerHostMaxRequests.Text = _settings.PerHostMaxConcurrentRequests.ToString();
+        SetGlobalSpeedLimitKBps.Text = _settings.GlobalSpeedLimitKBps.ToString();
+        SetYtdlpSpeedLimitKBps.Text = _settings.YtdlpSpeedLimitKBps.ToString();
+        CoreRunner.ConfigureCoreSession(_settings);
+
         SetAutoSalvage.IsChecked = _settings.AutoSalvage;
         SetBinaryMerge.IsChecked = _settings.BinaryMerge;
         SetNoMerge.IsChecked = _settings.NoMerge;
@@ -693,6 +841,21 @@ public partial class MainWindow : FluentWindow
         _settings.Proxy = SetProxy.Text.Trim();
         _settings.Headers = SetHeaders.Text.Trim();
 
+        if (int.TryParse(SetDirectHttpConcurrency.Text.Trim(), out int dh))
+            _settings.DirectHttpMaxConcurrency = Math.Clamp(dh, 1, 32);
+        if (int.TryParse(SetHlsVodConcurrency.Text.Trim(), out int hv))
+            _settings.HlsVodMaxConcurrency = Math.Clamp(hv, 1, 32);
+        if (int.TryParse(SetYtdlpFragments.Text.Trim(), out int yf))
+            _settings.YtdlpConcurrentFragments = Math.Clamp(yf, 1, 16);
+        if (int.TryParse(SetGlobalMaxRequests.Text.Trim(), out int gm))
+            _settings.GlobalMaxConcurrentRequests = Math.Clamp(gm, 1, 64);
+        if (int.TryParse(SetPerHostMaxRequests.Text.Trim(), out int ph))
+            _settings.PerHostMaxConcurrentRequests = Math.Clamp(ph, 1, 32);
+        if (long.TryParse(SetGlobalSpeedLimitKBps.Text.Trim(), out long gs))
+            _settings.GlobalSpeedLimitKBps = Math.Max(0, gs);
+        if (long.TryParse(SetYtdlpSpeedLimitKBps.Text.Trim(), out long ys))
+            _settings.YtdlpSpeedLimitKBps = Math.Max(0, ys);
+
         _settings.AutoSalvage = SetAutoSalvage.IsChecked == true;
         _settings.BinaryMerge = SetBinaryMerge.IsChecked == true;
         _settings.NoMerge = SetNoMerge.IsChecked == true;
@@ -710,7 +873,9 @@ public partial class MainWindow : FluentWindow
         };
 
         _settings.Save();
-        System.Windows.MessageBox.Show("全局设置已保存。", "提示", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+        CoreRunner.ConfigureCoreSession(_settings);
+        LoadSettingsToUi();
+        System.Windows.MessageBox.Show("全局设置已保存（全局并发与限速已即时生效）。", "提示", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
     }
 
     private void RefreshYtdlpStatus()
@@ -754,12 +919,46 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    protected override void OnClosing(CancelEventArgs e)
+    protected override async void OnClosing(CancelEventArgs e)
     {
+        if (_closingCompleted)
+        {
+            base.OnClosing(e);
+            return;
+        }
+
+        if (_closingInProgress)
+        {
+            e.Cancel = true;
+            return;
+        }
+
         _timer.Stop();
+
+        if (_queue.RunningTasks().Length > 0)
+        {
+            e.Cancel = true;
+            _closingInProgress = true;
+            try
+            {
+                // 顺序收尾：停派发 -> 取消在途并等待检查点落盘（最多 3 秒） -> 原子保存历史
+                await _queue.StopAllAndWaitAsync(TimeSpan.FromSeconds(3));
+            }
+            finally
+            {
+                TaskHistoryService.Save(_tasks);
+                _settings.Save();
+                _closingCompleted = true;
+                _closingInProgress = false;
+                Close();
+            }
+            return;
+        }
+
         _queue.StopAll();
         TaskHistoryService.Save(_tasks);
         _settings.Save();
+        _closingCompleted = true;
         base.OnClosing(e);
     }
 }

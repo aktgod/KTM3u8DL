@@ -260,6 +260,16 @@ namespace KTM3u8Downloader.Engines
                 psi.ArgumentList.Add(ffmpegExe);
             }
             AddCommonArgs(psi.ArgumentList, settings, includeFormat: true);
+            if (settings.YtdlpConcurrentFragments is int fragments)
+            {
+                psi.ArgumentList.Add("-N");
+                psi.ArgumentList.Add(Math.Clamp(fragments, 1, 16).ToString(CultureInfo.InvariantCulture));
+            }
+            if (settings.YtdlpSpeedLimitBytesPerSecond is > 0)
+            {
+                psi.ArgumentList.Add("--limit-rate");
+                psi.ArgumentList.Add(settings.YtdlpSpeedLimitBytesPerSecond.Value.ToString(CultureInfo.InvariantCulture));
+            }
             psi.ArgumentList.Add("--newline");
             psi.ArgumentList.Add("--no-playlist");
             psi.ArgumentList.Add("--merge-output-format");
@@ -301,6 +311,8 @@ namespace KTM3u8Downloader.Engines
                         progress?.Report(new CoreProgress
                         {
                             TaskId = taskId,
+                            Engine = "Ytdlp",
+                            BytesPerSecond = ParseSpeed(spd),
                             Percent = Math.Clamp(pct, 0, 100),
                             Speed = spd,
                             Downloaded = (int)Math.Round(pct),
@@ -374,6 +386,24 @@ namespace KTM3u8Downloader.Engines
                     Settings = settings
                 };
             }
+        }
+
+        private static long? ParseSpeed(string value)
+        {
+            var match = Regex.Match(value, @"^([\d.]+)\s*(B|KiB|MiB|GiB|TiB)/s$");
+            if (!match.Success || !double.TryParse(match.Groups[1].Value, NumberStyles.AllowDecimalPoint,
+                CultureInfo.InvariantCulture, out double magnitude))
+                return null;
+            int exponent = match.Groups[2].Value switch
+            {
+                "KiB" => 1,
+                "MiB" => 2,
+                "GiB" => 3,
+                "TiB" => 4,
+                _ => 0
+            };
+            double bytes = magnitude * Math.Pow(1024, exponent);
+            return bytes < long.MaxValue ? (long)bytes : null;
         }
 
         private static void AddCommonArgs(System.Collections.ObjectModel.Collection<string> args, CoreSettings settings, bool includeFormat)

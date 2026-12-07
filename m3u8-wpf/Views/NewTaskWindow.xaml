@@ -21,7 +21,7 @@
 
         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="20,10,20,12">
             <StackPanel>
-                <TextBlock Text="m3u8 / mpd 链接（支持多行批量，或使用「视频名称|链接」格式）"
+                <TextBlock Text="下载链接（支持 m3u8 / mpd / 视频网页 / 压缩包与模型大文件直链，支持多行或「名称|链接」）"
                            FontSize="12" Opacity="0.75" Margin="0,0,0,6" />
                 <Grid>
                     <Grid.ColumnDefinitions>
@@ -34,7 +34,7 @@
                                 AcceptsReturn="True"
                                 TextWrapping="Wrap"
                                 VerticalScrollBarVisibility="Auto"
-                                PlaceholderText="粘贴 m3u8 / mpd / mp4 直链或 B站/YouTube 等视频网页链接，一行一个"
+                                PlaceholderText="粘贴 m3u8 / mpd / .zip / .7z.001 / .safetensors / .gguf 直链或视频网页链接，一行一个"
                                 AllowDrop="True"
                                 PreviewDragOver="TxtSource_PreviewDragOver"
                                 Drop="TxtSource_Drop" />
@@ -94,12 +94,30 @@
                     </StackPanel>
                 </ui:Card>
 
-                <!-- 自定义文件名 -->
-                <TextBlock Text="保存文件名（可选，单条任务时生效；留空则自动识别）"
-                           FontSize="12" Opacity="0.75" Margin="0,14,0,6" />
-                <ui:TextBox x:Name="TxtCustomName" PlaceholderText="例如：27考研内科强化第01讲（留空自动命名）" />
+                <!-- 自定义文件名与引擎模式 -->
+                <Grid Margin="0,14,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="12" />
+                        <ColumnDefinition Width="190" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="保存文件名（可选，单条任务生效；留空保留远端原始完整文件名）"
+                                   FontSize="12" Opacity="0.75" Margin="0,0,0,6" />
+                        <ui:TextBox x:Name="TxtCustomName" PlaceholderText="留空自动保留原始文件名与分卷后缀（如 .7z.001 / .safetensors）" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                        <TextBlock Text="下载引擎" FontSize="12" Opacity="0.75" Margin="0,0,0,6" />
+                        <ComboBox x:Name="CmbEngineMode" SelectedIndex="0">
+                            <ComboBoxItem Content="自动识别 (Auto)" Tag="Auto" />
+                            <ComboBoxItem Content="直链多线程 (DirectHttp)" Tag="DirectHttp" />
+                            <ComboBoxItem Content="HLS/DASH 切片" Tag="HlsDash" />
+                            <ComboBoxItem Content="网站解析 (yt-dlp)" Tag="Ytdlp" />
+                        </ComboBox>
+                    </StackPanel>
+                </Grid>
 
-                <!-- 输出目录 -->
+                <!-- 输出目录与批量子目录 -->
                 <TextBlock Text="输出目录" FontSize="12" Opacity="0.75" Margin="0,12,0,6" />
                 <Grid>
                     <Grid.ColumnDefinitions>
@@ -114,6 +132,10 @@
                                Click="BtnBrowseDir_Click" />
                 </Grid>
 
+                <TextBlock Text="统一归类子目录（可选，批量下载游戏分卷/模型组时填入文件夹名）"
+                           FontSize="12" Opacity="0.75" Margin="0,10,0,6" />
+                <ui:TextBox x:Name="TxtSubFolder" PlaceholderText="例如：Cyberpunk_Mod（留空直接保存在上方输出目录）" />
+
                 <!-- 折叠高级覆盖选项 -->
                 <Expander Header="本次任务高级选项（请求头 / 代理 / 合并方式）" Margin="0,14,0,0">
                     <StackPanel Margin="0,8,0,0">
@@ -124,7 +146,7 @@
                         <ui:TextBox x:Name="TxtProxy" PlaceholderText="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:7891" Margin="0,0,0,10" />
 
                         <WrapPanel>
-                            <CheckBox x:Name="ChkUseBrowserCookies" Content="附带内置浏览器 Cookie（yt-dlp 登录站）" Margin="0,0,16,6" />
+                            <CheckBox x:Name="ChkUseBrowserCookies" Content="附带内置浏览器 Cookie（支持直链登录站与 yt-dlp）" Margin="0,0,16,6" />
                             <CheckBox x:Name="ChkBinaryMerge" Content="二进制合并" Margin="0,0,16,6" />
                             <CheckBox x:Name="ChkAudioOnly" Content="仅提取音频" Margin="0,0,16,6" />
                             <CheckBox x:Name="ChkFastStart" Content="MP4 faststart" Margin="0,0,16,6" />
