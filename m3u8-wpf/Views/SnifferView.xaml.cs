@@ -255,6 +255,8 @@ public partial class SnifferView : UserControl
 
     private void BtnClear_Click(object sender, RoutedEventArgs e)
     {
+        foreach (var item in _items)
+            item.DetachTask();
         _items.Clear();
         _seenUrls.Clear();
         TxtSniffCount.Text = "已捕获媒体流 (0)";
