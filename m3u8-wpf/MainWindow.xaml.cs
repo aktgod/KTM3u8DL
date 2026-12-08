@@ -125,7 +125,7 @@ public partial class MainWindow : FluentWindow
 
     private void BtnNewTask_Click(object sender, RoutedEventArgs e) => OpenNewTaskDialog();
 
-    private async void OpenNewTaskDialog(string initialUrl = "", string initialName = "", string initialHeaders = "")
+    private async void OpenNewTaskDialog(string initialUrl = "", string initialName = "", string initialHeaders = "", SniffedMediaItem sourceItem = null)
     {
         string cookiePath = await SnifferPanel.ExportCookiesAsync();
         var dlg = new NewTaskWindow(_settings, initialUrl, initialName, initialHeaders, cookiePath) { Owner = this };
@@ -136,6 +136,8 @@ public partial class MainWindow : FluentWindow
                 _tasks.Insert(0, t);
                 _queue.Enqueue(t);
             }
+            if (sourceItem != null && dlg.CreatedTasks.Count > 0)
+                sourceItem.AttachTask(dlg.CreatedTasks[0]);
             TaskHistoryService.Save(_tasks);
             UpdateSummary();
         }
@@ -144,53 +146,67 @@ public partial class MainWindow : FluentWindow
     private async void OnSnifferDownloadRequested(SniffedMediaItem item, bool directEnqueue)
     {
         string headers = string.IsNullOrWhiteSpace(item.Headers) ? _settings.Headers : item.Headers;
-        string cookiePath = await SnifferPanel.ExportCookiesAsync();
         if (!directEnqueue)
         {
-            OpenNewTaskDialog(item.Url, item.PageTitle, headers);
+            OpenNewTaskDialog(item.Url, item.PageTitle, headers, item);
             return;
         }
 
-        var options = new TaskOptions
-        {
-            WorkDir = _settings.WorkDir,
-            Headers = headers,
-            Proxy = _settings.Proxy,
-            MaxThreads = int.TryParse(_settings.MaxThreads, out int mx) ? Math.Max(1, mx) : 32,
-            MinThreads = int.TryParse(_settings.MinThreads, out int mn) ? Math.Max(1, mn) : 16,
-            RetryCount = int.TryParse(_settings.RetryCount, out int rt) ? Math.Max(0, rt) : 15,
-            TimeoutSeconds = int.TryParse(_settings.TimeOut, out int to) ? Math.Max(1, to) : 10,
-            Concurrency = Math.Clamp(_settings.Concurrency, 1, 8),
-            BinaryMerge = _settings.BinaryMerge,
-            NoMerge = _settings.NoMerge,
-            DeleteTemp = _settings.DeleteTemp,
-            NoProxy = _settings.NoProxy,
-            AudioOnly = _settings.AudioOnly,
-            ParseOnly = _settings.ParseOnly,
-            FastStart = _settings.FastStart,
-            DisableDate = _settings.DisableDate,
-            DisableCheck = _settings.DisableCheck,
-            AutoSalvage = _settings.AutoSalvage,
-            CookieFile = cookiePath,
-            DirectHttpMaxConcurrency = Math.Clamp(_settings.DirectHttpMaxConcurrency, 1, 32),
-            HlsVodMaxConcurrency = Math.Clamp(_settings.HlsVodMaxConcurrency, 1, 32),
-            YtdlpConcurrentFragments = Math.Clamp(_settings.YtdlpConcurrentFragments, 1, 16),
-            YtdlpSpeedLimitBytesPerSecond = _settings.YtdlpSpeedLimitKBps > 0 ? _settings.YtdlpSpeedLimitKBps * 1024L : 0L,
-            GapPolicy = _settings.GapPolicy switch
-            {
-                "Conservative" => GapPolicy.Conservative,
-                "ReportOnly" => GapPolicy.ReportOnly,
-                _ => GapPolicy.SkipGaps
-            }
-        };
+        if (!item.CanClickDirectDownload)
+            return;
 
-        var task = Services.TaskFactory.Create(item.Url, options, item.PageTitle);
-        task.Message = "来自网页嗅探（已附带请求头）";
-        _tasks.Insert(0, task);
-        _queue.Enqueue(task);
-        TaskHistoryService.Save(_tasks);
-        UpdateSummary();
-        AppendGlobalLog($"[{task.Id}] >>> 从网页嗅探入队：{task.DisplayName}");
+        item.IsEnqueuing = true;
+        try
+        {
+            string cookiePath = await SnifferPanel.ExportCookiesAsync();
+
+            var options = new TaskOptions
+            {
+                WorkDir = _settings.WorkDir,
+                Headers = headers,
+                Proxy = _settings.Proxy,
+                MaxThreads = int.TryParse(_settings.MaxThreads, out int mx) ? Math.Max(1, mx) : 32,
+                MinThreads = int.TryParse(_settings.MinThreads, out int mn) ? Math.Max(1, mn) : 16,
+                RetryCount = int.TryParse(_settings.RetryCount, out int rt) ? Math.Max(0, rt) : 15,
+                TimeoutSeconds = int.TryParse(_settings.TimeOut, out int to) ? Math.Max(1, to) : 10,
+                Concurrency = Math.Clamp(_settings.Concurrency, 1, 8),
+                BinaryMerge = _settings.BinaryMerge,
+                NoMerge = _settings.NoMerge,
+                DeleteTemp = _settings.DeleteTemp,
+                NoProxy = _settings.NoProxy,
+                AudioOnly = _settings.AudioOnly,
+                ParseOnly = _settings.ParseOnly,
+                FastStart = _settings.FastStart,
+                DisableDate = _settings.DisableDate,
+                DisableCheck = _settings.DisableCheck,
+                AutoSalvage = _settings.AutoSalvage,
+                CookieFile = cookiePath,
+                DirectHttpMaxConcurrency = Math.Clamp(_settings.DirectHttpMaxConcurrency, 1, 32),
+                HlsVodMaxConcurrency = Math.Clamp(_settings.HlsVodMaxConcurrency, 1, 32),
+                YtdlpConcurrentFragments = Math.Clamp(_settings.YtdlpConcurrentFragments, 1, 16),
+                YtdlpSpeedLimitBytesPerSecond = _settings.YtdlpSpeedLimitKBps > 0 ? _settings.YtdlpSpeedLimitKBps * 1024L : 0L,
+                GapPolicy = _settings.GapPolicy switch
+                {
+                    "Conservative" => GapPolicy.Conservative,
+                    "ReportOnly" => GapPolicy.ReportOnly,
+                    _ => GapPolicy.SkipGaps
+                }
+            };
+
+            var task = Services.TaskFactory.Create(item.Url, options, item.PageTitle);
+            task.Message = "来自网页嗅探（已附带请求头）";
+            item.AttachTask(task);
+            _tasks.Insert(0, task);
+            _queue.Enqueue(task);
+            TaskHistoryService.Save(_tasks);
+            UpdateSummary();
+            AppendGlobalLog($"[{task.Id}] >>> 从网页嗅探入队：{task.DisplayName}");
+        }
+        catch
+        {
+            item.IsEnqueuing = false;
+            throw;
+        }
     }
 
     private void Window_PreviewDragOver(object sender, DragEventArgs e)
