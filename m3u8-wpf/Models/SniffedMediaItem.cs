@@ -31,10 +31,10 @@ public sealed class SniffedMediaItem : INotifyPropertyChanged
         {
             if (ReferenceEquals(_linkedTask, value)) return;
             if (_linkedTask != null)
-                _linkedTask.PropertyChanged -= OnLinkedTaskPropertyChanged;
+                PropertyChangedEventManager.RemoveHandler(_linkedTask, OnLinkedTaskPropertyChanged, string.Empty);
             _linkedTask = value;
             if (_linkedTask != null)
-                _linkedTask.PropertyChanged += OnLinkedTaskPropertyChanged;
+                PropertyChangedEventManager.AddHandler(_linkedTask, OnLinkedTaskPropertyChanged, string.Empty);
             NotifyDownloadUiChanged();
         }
     }
@@ -98,6 +98,12 @@ public sealed class SniffedMediaItem : INotifyPropertyChanged
     {
         _isEnqueuing = false;
         LinkedTask = task;
+    }
+
+    public void DetachTask()
+    {
+        _isEnqueuing = false;
+        LinkedTask = null;
     }
 
     private void OnLinkedTaskPropertyChanged(object sender, PropertyChangedEventArgs e)
