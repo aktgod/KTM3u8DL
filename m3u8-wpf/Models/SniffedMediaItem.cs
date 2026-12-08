@@ -3,10 +3,11 @@ using System.Runtime.CompilerServices;
 
 namespace KTM3u8DL.Models;
 
-public sealed class SniffedMediaItem : INotifyPropertyChanged
+public sealed class SniffedMediaItem : INotifyPropertyChanged, IDisposable
 {
     private DownloadTaskItem _linkedTask;
     private bool _isEnqueuing;
+    private bool _disposed;
 
     public event PropertyChangedEventHandler PropertyChanged;
 
@@ -23,6 +24,8 @@ public sealed class SniffedMediaItem : INotifyPropertyChanged
     public string DisplayTitle => string.IsNullOrWhiteSpace(PageTitle) ? Url : PageTitle;
 
     public bool HasHeaders => !string.IsNullOrWhiteSpace(Headers);
+
+    public bool IsDisposed => _disposed;
 
     public DownloadTaskItem LinkedTask
     {
@@ -44,15 +47,16 @@ public sealed class SniffedMediaItem : INotifyPropertyChanged
         get => _isEnqueuing;
         set
         {
+            if (_disposed && value) return;
             if (_isEnqueuing == value) return;
             _isEnqueuing = value;
             NotifyDownloadUiChanged();
         }
     }
 
-    public bool ShowDownloadProgress => _isEnqueuing || _linkedTask != null;
+    public bool ShowDownloadProgress => !_disposed && (_isEnqueuing || _linkedTask != null);
 
-    public bool CanClickDirectDownload => !_isEnqueuing && (_linkedTask == null || !_linkedTask.IsActive);
+    public bool CanClickDirectDownload => !_disposed && !_isEnqueuing && (_linkedTask == null || !_linkedTask.IsActive);
 
     public string DirectDownloadButtonText
     {
@@ -96,19 +100,38 @@ public sealed class SniffedMediaItem : INotifyPropertyChanged
 
     public void AttachTask(DownloadTaskItem task)
     {
+        if (_disposed) return;
+
+        bool wasEnqueuing = _isEnqueuing;
+        bool sameTask = ReferenceEquals(_linkedTask, task);
         _isEnqueuing = false;
         LinkedTask = task;
+        if (sameTask && wasEnqueuing)
+            NotifyDownloadUiChanged();
     }
 
     public void DetachTask()
     {
+        bool wasEnqueuing = _isEnqueuing;
+        bool alreadyNull = _linkedTask == null;
         _isEnqueuing = false;
         LinkedTask = null;
+        if (alreadyNull && wasEnqueuing)
+            NotifyDownloadUiChanged();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        DetachTask();
     }
 
     private void OnLinkedTaskPropertyChanged(object sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(DownloadTaskItem.Status)
+        if (_disposed || !ReferenceEquals(sender, _linkedTask)) return;
+        if (string.IsNullOrEmpty(e.PropertyName)
+            || e.PropertyName is nameof(DownloadTaskItem.Status)
             or nameof(DownloadTaskItem.ProgressPercent)
             or nameof(DownloadTaskItem.IsIndeterminate)
             or nameof(DownloadTaskItem.Speed)

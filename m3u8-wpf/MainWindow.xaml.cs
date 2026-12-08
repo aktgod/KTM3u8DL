@@ -136,7 +136,7 @@ public partial class MainWindow : FluentWindow
                 _tasks.Insert(0, t);
                 _queue.Enqueue(t);
             }
-            if (sourceItem != null && dlg.CreatedTasks.Count > 0)
+            if (sourceItem != null && !sourceItem.IsDisposed && SnifferPanel.ContainsItem(sourceItem) && dlg.CreatedTasks.Count > 0)
                 sourceItem.AttachTask(dlg.CreatedTasks[0]);
             TaskHistoryService.Save(_tasks);
             UpdateSummary();
@@ -195,17 +195,18 @@ public partial class MainWindow : FluentWindow
 
             var task = Services.TaskFactory.Create(item.Url, options, item.PageTitle);
             task.Message = "来自网页嗅探（已附带请求头）";
-            item.AttachTask(task);
+            if (!item.IsDisposed && SnifferPanel.ContainsItem(item))
+                item.AttachTask(task);
             _tasks.Insert(0, task);
             _queue.Enqueue(task);
             TaskHistoryService.Save(_tasks);
             UpdateSummary();
             AppendGlobalLog($"[{task.Id}] >>> 从网页嗅探入队：{task.DisplayName}");
         }
-        catch
+        catch (Exception ex)
         {
             item.IsEnqueuing = false;
-            throw;
+            AppendGlobalLog($">>> 网页嗅探入队失败：{ex.Message}");
         }
     }
 
@@ -964,6 +965,8 @@ public partial class MainWindow : FluentWindow
             {
                 TaskHistoryService.Save(_tasks);
                 _settings.Save();
+                SnifferPanel.DownloadRequested -= OnSnifferDownloadRequested;
+                SnifferPanel.Cleanup();
                 _closingCompleted = true;
                 _closingInProgress = false;
                 Close();
@@ -974,6 +977,8 @@ public partial class MainWindow : FluentWindow
         _queue.StopAll();
         TaskHistoryService.Save(_tasks);
         _settings.Save();
+        SnifferPanel.DownloadRequested -= OnSnifferDownloadRequested;
+        SnifferPanel.Cleanup();
         _closingCompleted = true;
         base.OnClosing(e);
     }

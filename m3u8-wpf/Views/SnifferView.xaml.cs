@@ -41,14 +41,8 @@ public partial class SnifferView : UserControl
             core.Settings.AreDefaultContextMenusEnabled = true;
             core.Settings.IsStatusBarEnabled = false;
 
-            core.NavigationStarting += (_, e) =>
-            {
-                Dispatcher.BeginInvoke(() => TxtUrl.Text = e.Uri);
-            };
-            core.SourceChanged += (_, _) =>
-            {
-                Dispatcher.BeginInvoke(() => TxtUrl.Text = WebView.Source?.ToString() ?? "");
-            };
+            core.NavigationStarting += Core_NavigationStarting;
+            core.SourceChanged += Core_SourceChanged;
 
             // 拦截所有网络请求，捕获 m3u8 / mpd 与实时请求头
             core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
@@ -56,12 +50,7 @@ public partial class SnifferView : UserControl
             core.WebResourceResponseReceived += Core_WebResourceResponseReceived;
 
             // 新窗口拦截：在当前页打开，避免弹出独立浏览器窗口丢失嗅探上下文
-            core.NewWindowRequested += (_, e) =>
-            {
-                e.Handled = true;
-                if (!string.IsNullOrWhiteSpace(e.Uri))
-                    core.Navigate(e.Uri);
-            };
+            core.NewWindowRequested += Core_NewWindowRequested;
 
             _initialized = true;
             InitOverlay.Visibility = Visibility.Collapsed;
@@ -253,14 +242,49 @@ public partial class SnifferView : UserControl
         if (_initialized) WebView.Reload();
     }
 
-    private void BtnClear_Click(object sender, RoutedEventArgs e)
+    private void Core_NavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
+    {
+        Dispatcher.BeginInvoke(() => TxtUrl.Text = e.Uri);
+    }
+
+    private void Core_SourceChanged(object sender, CoreWebView2SourceChangedEventArgs e)
+    {
+        Dispatcher.BeginInvoke(() => TxtUrl.Text = WebView.Source?.ToString() ?? "");
+    }
+
+    private void Core_NewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
+    {
+        e.Handled = true;
+        if (!string.IsNullOrWhiteSpace(e.Uri))
+            WebView.CoreWebView2?.Navigate(e.Uri);
+    }
+
+    public bool ContainsItem(SniffedMediaItem item) => item != null && _items.Contains(item);
+
+    public void ClearCapturedItems()
     {
         foreach (var item in _items)
-            item.DetachTask();
+            item.Dispose();
         _items.Clear();
         _seenUrls.Clear();
         TxtSniffCount.Text = "已捕获媒体流 (0)";
     }
+
+    public void Cleanup()
+    {
+        ClearCapturedItems();
+        if (_initialized && WebView.CoreWebView2 != null)
+        {
+            var core = WebView.CoreWebView2;
+            core.NavigationStarting -= Core_NavigationStarting;
+            core.SourceChanged -= Core_SourceChanged;
+            core.WebResourceRequested -= Core_WebResourceRequested;
+            core.WebResourceResponseReceived -= Core_WebResourceResponseReceived;
+            core.NewWindowRequested -= Core_NewWindowRequested;
+        }
+    }
+
+    private void BtnClear_Click(object sender, RoutedEventArgs e) => ClearCapturedItems();
 
     private void BtnCopyUrl_Click(object sender, RoutedEventArgs e)
     {
