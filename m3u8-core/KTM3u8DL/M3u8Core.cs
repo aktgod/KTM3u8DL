@@ -36,6 +36,10 @@ namespace KTM3u8Downloader
         public static bool HasDirectHttpCheckpoint(string workDir, string taskId) =>
             DirectHttpCheckpoint.Exists(workDir, taskId);
 
+        /// <summary>读取上次提交的直链检查点进度。</summary>
+        public static DirectHttpCheckpointInfo GetDirectHttpCheckpointInfo(string workDir, string taskId) =>
+            string.IsNullOrWhiteSpace(taskId) ? null : new DirectHttpCheckpoint.Paths(workDir, taskId).Load()?.GetInfo();
+
         /// <summary>
         /// 以库模式执行一次下载。不触发 Environment.Exit / Console.ReadKey / UAC / 更新检查。
         /// 阶段 2：每次调用创建独立 DownloadContext 并用 AsyncLocal 绑定，支持同进程多任务并发。
@@ -60,8 +64,27 @@ namespace KTM3u8Downloader
             if (string.IsNullOrWhiteSpace(input))
                 return new CoreResult { Success = false, ExitCode = -1, Settings = settings, Message = "输入为空", Canceled = cancellationToken.IsCancellationRequested, TaskId = taskId };
 
+            if (settings.ProxyConfigurationError is { } proxyError)
+            {
+                var result = new CoreResult
+                {
+                    ExitCode = -1, Settings = settings, Message = proxyError, FailureKind = CoreFailureKind.Unknown,
+                    TaskId = string.IsNullOrWhiteSpace(settings.TaskId) ? taskId : settings.TaskId
+                };
+                if (!string.IsNullOrWhiteSpace(settings.TaskId))
+                {
+                    var paths = new DirectHttpCheckpoint.Paths(settings.WorkDir, settings.TaskId);
+                    if (paths.Load() is { } checkpoint)
+                    {
+                        result.EngineUsed = "DirectHttp";
+                        DirectHttpEngine.SetRecoveryInfo(result, paths, checkpoint);
+                    }
+                }
+                return result;
+            }
+
             // 多引擎路由：直链 HTTP 或网站主页链接（yt-dlp）直接交由对应引擎处理
-            var engine = EngineRouter.Resolve(input, settings, cancellationToken);
+            var engine = EngineRouter.Resolve(input, settings, cancellationToken, progress);
             if (engine == EngineKind.DirectHttp)
                 return DirectHttpEngine.Download(input, settings, saveName, progress, cancellationToken, logSink);
             if (engine == EngineKind.Ytdlp)
@@ -160,6 +183,11 @@ namespace KTM3u8Downloader
             }
 
             settings ??= CoreSettings.LoadDefault();
+            if (settings.ProxyConfigurationError is { } proxyError)
+            {
+                res.Error = proxyError;
+                return res;
+            }
             var engine = EngineRouter.Resolve(input, settings, cancellationToken);
             if (engine == EngineKind.DirectHttp)
                 return DirectHttpEngine.Probe(input, settings, cancellationToken);
@@ -178,6 +206,7 @@ namespace KTM3u8Downloader
                     WorkDir = tempWorkDir,
                     Headers = settings.Headers,
                     Proxy = settings.Proxy,
+                    ProxyMode = settings.ProxyMode,
                     NoProxy = settings.NoProxy,
                     TimeOut = settings.TimeOut,
                     ParseOnly = true
@@ -288,13 +317,14 @@ namespace KTM3u8Downloader
         /// <summary>把 GUI 的 settings.json 映射到核心内部选项。</summary>
         internal static MyOptions BuildOptions(string input, CoreSettings s, string saveName)
         {
+            var proxy = s.ResolveProxy();
             var o = new MyOptions
             {
                 Input = input ?? "",
                 SaveName = saveName ?? "",
                 WorkDir = s.WorkDir,
                 Headers = s.Headers,
-                ProxyAddress = s.Proxy,
+                ProxyAddress = proxy.Address,
                 MaxThreads = ParseUInt(s.MaxThreads, 32),
                 MinThreads = ParseUInt(s.MinThreads, 16),
                 HlsVodMaxConcurrency = s.HlsVodMaxConcurrency,
@@ -303,7 +333,7 @@ namespace KTM3u8Downloader
                 EnableBinaryMerge = s.BinaryMerge,
                 NoMerge = s.NoMerge,
                 EnableDelAfterDone = s.DeleteTemp,
-                NoProxy = s.NoProxy,
+                NoProxy = proxy.Mode == NetworkProxyMode.Direct,
                 EnableAudioOnly = s.AudioOnly,
                 EnableParseOnly = s.ParseOnly,
                 EnableMuxFastStart = s.FastStart,
@@ -350,11 +380,36 @@ namespace KTM3u8Downloader
         }
     }
 
+    public enum CoreFailureKind
+    {
+        None = 0,
+        Unknown = 1,
+        Canceled = 2,
+        AuthOrExpired = 3,
+        RateLimited = 4,
+        DiskOrIo = 5,
+        Network = 6,
+        ResourceMismatch = 7
+    }
+
+    public sealed class DirectHttpCheckpointInfo
+    {
+        public string FileName { get; set; } = "";
+        public long DownloadedBytes { get; set; }
+        public long TotalBytes { get; set; }
+        public int CompletedChunks { get; set; }
+        public int TotalChunks { get; set; }
+    }
+
     public class CoreResult
     {
         /// <summary>本次取消或失败后是否仍有可续传检查点。</summary>
         public bool CanResume { get; set; }
         public string ResumableStatePath { get; set; } = "";
+        public CoreFailureKind FailureKind { get; set; } = CoreFailureKind.None;
+        public int? HttpStatusCode { get; set; }
+        public long ResumableBytes { get; set; }
+        public long ResumableTotalBytes { get; set; }
         /// <summary>是否因本地磁盘空间不足或本地文件 IO 故障中止。</summary>
         public bool IsDiskFullError { get; set; }
         public bool Success { get; set; }

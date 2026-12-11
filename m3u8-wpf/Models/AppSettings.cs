@@ -9,6 +9,7 @@ public class AppSettings
     public string WorkDir { get; set; } = AppPaths.DefaultDownloadsDir;
     public string Headers { get; set; } = "";
     public string Proxy { get; set; } = "";
+    public NetworkProxyMode ProxyMode { get; set; } = NetworkProxyMode.Inherit;
     public string MaxThreads { get; set; } = "32";
     public string MinThreads { get; set; } = "16";
     public string RetryCount { get; set; } = "15";

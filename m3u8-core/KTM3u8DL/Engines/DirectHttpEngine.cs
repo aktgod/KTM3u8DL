@@ -20,6 +20,7 @@ namespace KTM3u8Downloader.Engines
     {
         private const long MultiThreadThreshold = 2 * 1024 * 1024;
         private const int BufferSize = 64 * 1024;
+        private const string CooldownStage = "RateLimitCooldown";
         private static DownloadSession Session => DownloadSession.Shared;
 
         public static ProbeResult Probe(string url, CoreSettings settings, CancellationToken ct)
@@ -62,6 +63,7 @@ namespace KTM3u8Downloader.Engines
             bool stableId = !string.IsNullOrWhiteSpace(settings.TaskId);
             string taskId = stableId ? settings.TaskId : Guid.NewGuid().ToString("N");
             bool keepPartial = stableId && settings.KeepPartialOnCancelOrFailure;
+            bool protectCheckpoint = false;
             int concurrency = GetConcurrency(settings);
             var metrics = new DownloadMetrics("DirectHttp", concurrency);
             var result = new CoreResult { TaskId = taskId, EngineUsed = "DirectHttp", Settings = settings, ExitCode = -1 };
@@ -81,7 +83,7 @@ namespace KTM3u8Downloader.Engines
                 var snapshot = metrics.Apply(new CoreProgress
                 {
                     TaskId = taskId,
-                    Stage = Volatile.Read(ref stage),
+                    Stage = metrics.IsWaitingForCooldown ? CooldownStage : Volatile.Read(ref stage),
                     FileName = Volatile.Read(ref fileName),
                     TotalBytes = length
                 });
@@ -101,25 +103,43 @@ namespace KTM3u8Downloader.Engines
                 paths = new DirectHttpCheckpoint.Paths(settings.WorkDir, taskId);
                 Disk(() => Directory.CreateDirectory(paths.DirectoryPath));
                 lease = LockTask(paths);
+                var previous = paths.Load();
+                protectCheckpoint = settings.RequireExistingCheckpointMatch && previous != null;
                 ct.ThrowIfCancellationRequested();
                 int seconds = int.TryParse(settings.TimeOut, out int configured) && configured > 0
                     ? Math.Min(configured, 3600) : 30;
                 var timeout = TimeSpan.FromSeconds(seconds);
                 int retries = int.TryParse(settings.RetryCount, out int count) ? Math.Clamp(count, 0, 15) : 3;
-                var uri = new Uri(url.Trim());
+                if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+                {
+                    if (protectCheckpoint)
+                        throw new CheckpointMismatchException("新链接不是有效的 HTTP(S) 直链");
+                    throw new ArgumentException("请输入有效的 HTTP(S) 直链。");
+                }
                 string source = DirectHttpCheckpoint.ResourceKey(uri);
                 var auth = new RequestAuth(settings);
                 using var client = CreateClient(settings, seconds, managedTransfer: true, useCookies: false);
-                var previous = paths.Load();
                 bool downloaded = false;
                 for (int probeAttempt = 0; ; probeAttempt++)
                 {
-                    var remote = await ProbeForDownloadAsync(client, uri, auth, timeout, retries, metrics, ct)
-                        .ConfigureAwait(false);
+                    RemoteInfo remote;
+                    try
+                    {
+                        remote = await ProbeForDownloadAsync(client, uri, auth, timeout, retries, metrics, ct)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (protectCheckpoint && ex is (InvalidDataException or HtmlResponseException))
+                    {
+                        throw new CheckpointMismatchException("新链接的响应无法验证原断点资源");
+                    }
                     Interlocked.Exchange(ref total, remote.Length);
+                    if (protectCheckpoint && remote.RangeFailureStatus is int status && status >= 500)
+                        throw new HttpRequestException(null, null, (HttpStatusCode)status);
                     bool reuse = previous != null && remote.Matches(previous, source);
                     if (!reuse)
                     {
+                        if (protectCheckpoint)
+                            throw new CheckpointMismatchException(remote.DescribeMismatch(previous, source), remote.RangeFailureStatus);
                         if (previous != null)
                             logSink?.Invoke("[直链引擎] 无法确认原区间仍然有效，重新下载文件。", 1);
                         Disk(paths.Reset);
@@ -136,8 +156,15 @@ namespace KTM3u8Downloader.Engines
                     try
                     {
                         downloaded = await DownloadRangesAsync(client, uri, auth, remote, paths,
-                            reuse ? previous : null, source, fileName, keepPartial, concurrency, retries, timeout,
+                            reuse ? previous : null, source, fileName, keepPartial || protectCheckpoint, protectCheckpoint,
+                            concurrency, retries, timeout,
                             metrics, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (protectCheckpoint &&
+                        ex is (ResourceChangedException or HtmlResponseException))
+                    {
+                        throw new CheckpointMismatchException("续传请求无法确认仍为原断点资源",
+                            (ex as ResourceChangedException)?.Status);
                     }
                     catch (ResourceChangedException)
                     {
@@ -152,6 +179,8 @@ namespace KTM3u8Downloader.Engines
 
                     if (!downloaded)
                     {
+                        if (protectCheckpoint)
+                            throw new CheckpointMismatchException("续传请求的服务器忽略了字节范围");
                         logSink?.Invoke("[直链引擎] 服务端忽略字节范围，改用单流下载。", 1);
                         Disk(paths.Reset);
                     }
@@ -176,16 +205,25 @@ namespace KTM3u8Downloader.Engines
                 Volatile.Write(ref stage, "Completed");
                 logSink?.Invoke($"[直链引擎] 下载完成: {result.OutputPath}", 1);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (Exception) when (!result.Success && ct.IsCancellationRequested)
             {
                 result.Canceled = true;
                 result.ExitCode = -2;
+                result.FailureKind = CoreFailureKind.Canceled;
                 result.Message = "用户已取消";
                 Volatile.Write(ref stage, "Canceled");
             }
             catch (Exception ex)
             {
-                result.IsDiskFullError = ex is LocalDiskException;
+                result.HttpStatusCode = ex switch
+                {
+                    HttpRequestException { StatusCode: { } status } => (int)status,
+                    CheckpointMismatchException mismatch => mismatch.Status,
+                    ResourceChangedException changed => changed.Status,
+                    _ => null
+                };
+                result.FailureKind = ClassifyFailure(ex, result.HttpStatusCode);
+                result.IsDiskFullError = result.FailureKind == CoreFailureKind.DiskOrIo;
                 metrics.Error(ex);
                 result.Message = ex is HttpRequestException or TimeoutException
                     ? DownloadMetrics.Summarize(ex) : ex.Message;
@@ -199,12 +237,10 @@ namespace KTM3u8Downloader.Engines
                 {
                     using (lease)
                     {
-                        if (!result.Success && keepPartial && paths.Load() != null)
-                        {
-                            result.CanResume = true;
-                            result.ResumableStatePath = paths.State;
-                        }
-                        else
+                        var checkpoint = !result.Success && (keepPartial || protectCheckpoint) ? paths.Load() : null;
+                        if (checkpoint != null)
+                            SetRecoveryInfo(result, paths, checkpoint);
+                        else if (result.Success || !protectCheckpoint)
                         {
                             try { paths.Reset(); }
                             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -214,11 +250,37 @@ namespace KTM3u8Downloader.Engines
                         }
                     }
                 }
+                else if (paths != null && (keepPartial || settings.RequireExistingCheckpointMatch) &&
+                    paths.Load() is { } checkpoint)
+                {
+                    SetRecoveryInfo(result, paths, checkpoint);
+                }
                 await reporter.ConfigureAwait(false);
                 Report();
             }
             return result;
         }
+
+        internal static void SetRecoveryInfo(CoreResult result, DirectHttpCheckpoint.Paths paths, DirectHttpCheckpoint checkpoint)
+        {
+            var info = checkpoint.GetInfo();
+            result.CanResume = true;
+            result.ResumableStatePath = paths.State;
+            result.ResumableBytes = info.DownloadedBytes;
+            result.ResumableTotalBytes = info.TotalBytes;
+        }
+
+        private static CoreFailureKind ClassifyFailure(Exception error, int? status) => (error, status) switch
+        {
+            (CheckpointMismatchException, _) => CoreFailureKind.ResourceMismatch,
+            (LocalDiskException, _) => CoreFailureKind.DiskOrIo,
+            (_, 401 or 403 or 410) => CoreFailureKind.AuthOrExpired,
+            (_, 429) => CoreFailureKind.RateLimited,
+            (_, 408 or >= 500) => CoreFailureKind.Network,
+            (HttpRequestException, null) or (HttpIOException, _) or (EndOfStreamException, _) or (TimeoutException, _) or
+                (System.Net.Sockets.SocketException, _) => CoreFailureKind.Network,
+            _ => CoreFailureKind.Unknown
+        };
 
         private static async Task ReportPeriodicallyAsync(Action report, CancellationToken ct)
         {
@@ -262,13 +324,38 @@ namespace KTM3u8Downloader.Engines
             public DateTimeOffset? LastModified;
             public string Target;
             public Uri FinalUri;
+            public int? RangeFailureStatus;
 
             public bool Matches(DirectHttpCheckpoint state, string source) =>
-                SupportRange && Length == state.Length && source == state.Source && Target == state.Target &&
+                SupportRange && Length == state.Length && source == state.Source && Target == state.Target && MatchesValidator(state);
+
+            private bool MatchesValidator(DirectHttpCheckpoint state) =>
                 (state.ETag != null ? state.ETag == ETag?.ToString() : ETag == null && state.LastModified == LastModified);
+
+            public string DescribeMismatch(DirectHttpCheckpoint state, string source)
+            {
+                if (Length >= 0 && Length != state.Length)
+                    return "新链接文件大小与原断点不一致";
+                if (!SupportRange)
+                    return "新链接的服务器不支持可验证的字节范围";
+                if (source != state.Source || Target != state.Target)
+                    return "新链接的来源或最终下载地址与原断点不一致";
+                if (ETag == null && !LastModified.HasValue)
+                    return "新链接缺少可验证的资源标识";
+                return "新链接的文件版本标识与原断点不一致";
+            }
         }
 
-        private sealed class ResourceChangedException() : IOException("下载期间源文件版本发生变化。") { }
+        private sealed class CheckpointMismatchException(string reason, int? status = null) :
+            IOException($"{reason}，已保留原有断点。")
+        {
+            public int? Status { get; } = status;
+        }
+
+        private sealed class ResourceChangedException(int? status = null) : IOException("下载期间源文件版本发生变化。")
+        {
+            public int? Status { get; } = status;
+        }
         private sealed class RangeIgnoredException : Exception { }
         private sealed class HtmlResponseException() : IOException("响应是 HTML 页面，疑似需要登录、触发限流或防盗链。") { }
         private sealed class LocalDiskException(Exception cause = null) :
@@ -288,14 +375,18 @@ namespace KTM3u8Downloader.Engines
             }
         }
 
-        internal static EngineKind? PeekEngine(Uri uri, CoreSettings settings, bool numericVolume, CancellationToken ct)
+        internal static EngineKind? PeekEngine(Uri uri, CoreSettings settings, bool numericVolume, CancellationToken ct,
+            IProgress<CoreProgress> progress = null)
         {
             try
             {
-                using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                budget.CancelAfter(TimeSpan.FromSeconds(4));
+                var metrics = progress == null ? null : new DownloadMetrics("DirectHttp", 1,
+                    onCooldown: () => progress.Report(new CoreProgress
+                    {
+                        TaskId = settings.TaskId, Stage = CooldownStage, Engine = "DirectHttp", ActiveRequests = 0
+                    }));
                 using var client = CreateClient(settings, 4, managedTransfer: true, useCookies: false);
-                return PeekEngineAsync(client, uri, new RequestAuth(settings), numericVolume, budget.Token)
+                return PeekEngineAsync(client, uri, new RequestAuth(settings), numericVolume, metrics, ct)
                     .GetAwaiter().GetResult();
             }
             catch (Exception ex) when (ex is HttpRequestException or TimeoutException or OperationCanceledException)
@@ -305,15 +396,17 @@ namespace KTM3u8Downloader.Engines
         }
 
         private static async Task<EngineKind?> PeekEngineAsync(HttpClient client, Uri uri, RequestAuth auth,
-            bool numericVolume, CancellationToken ct)
+            bool numericVolume, DownloadMetrics metrics, CancellationToken ct)
         {
             var timeout = TimeSpan.FromSeconds(4);
-            using (var head = await TryHeadAsync(client, uri, auth, timeout, null, ct).ConfigureAwait(false))
+            using (var head = await TryHeadAsync(client, uri, auth, timeout, metrics, ct).ConfigureAwait(false))
             {
                 if (!numericVolume && head != null && Classify(head.Message, false) is EngineKind engine)
                     return engine;
             }
-            using var range = await ProbeRangeAsync(client, uri, auth, timeout, null, ct).ConfigureAwait(false);
+            using var range = await ProbeRangeAsync(client, uri, auth, timeout, metrics, ct).ConfigureAwait(false);
+            if (range.Message.StatusCode == HttpStatusCode.TooManyRequests && range.Message.Headers.RetryAfter != null)
+                return EngineKind.DirectHttp;
             return Classify(range.Message, numericVolume);
         }
 
@@ -377,12 +470,14 @@ namespace KTM3u8Downloader.Engines
             if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && contentRange?.Length == 0)
             {
                 info.Length = 0;
+                info.RangeFailureStatus = (int)response.StatusCode;
                 return info;
             }
             if (response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.MethodNotAllowed
                 or HttpStatusCode.RequestedRangeNotSatisfiable or HttpStatusCode.NotImplemented)
             {
                 RejectHtml(info.ContentType);
+                info.RangeFailureStatus = (int)response.StatusCode;
                 return info;
             }
             response.EnsureSuccessStatusCode();
@@ -462,7 +557,7 @@ namespace KTM3u8Downloader.Engines
 
         private static async Task<bool> DownloadRangesAsync(HttpClient client, Uri uri, RequestAuth auth,
             RemoteInfo remote, DirectHttpCheckpoint.Paths paths, DirectHttpCheckpoint previous, string source,
-            string fileName, bool keepPartial, int concurrency, int retries, TimeSpan timeout,
+            string fileName, bool keepPartial, bool protectCheckpoint, int concurrency, int retries, TimeSpan timeout,
             DownloadMetrics metrics, CancellationToken ct)
         {
             long length = remote.Length;
@@ -496,11 +591,22 @@ namespace KTM3u8Downloader.Engines
                 }
             }
             metrics.SetPending(pending);
-            using var file = Disk(() => File.OpenHandle(paths.Part, previous == null ? FileMode.CreateNew : FileMode.Open,
-                FileAccess.Write, FileShare.None, FileOptions.Asynchronous, preallocationSize: previous == null ? length : 0));
+            if (protectCheckpoint && pending == 0)
+                return true;
+
+            // Keep the original files intact until every new range passes validation.
+            var stagedOffsets = protectCheckpoint ? new ConcurrentDictionary<int, long>() : null;
+            long stagedLength = 0;
+            if (protectCheckpoint)
+                CheckSpace(paths.DirectoryPath, length, metrics.ConfirmedBytes);
+            using var file = protectCheckpoint
+                ? Disk(() => File.OpenHandle(paths.ResumeStaging, FileMode.Create, FileAccess.ReadWrite,
+                    FileShare.None, FileOptions.Asynchronous | FileOptions.DeleteOnClose))
+                : Disk(() => File.OpenHandle(paths.Part, previous == null ? FileMode.CreateNew : FileMode.Open,
+                    FileAccess.Write, FileShare.None, FileOptions.Asynchronous, preallocationSize: previous == null ? length : 0));
             if (previous == null)
                 Disk(() => RandomAccess.SetLength(file, length));
-            if (persist)
+            if (persist && !protectCheckpoint)
                 Disk(() => paths.Save(state));
 
             long nextChunk = -1;
@@ -531,6 +637,7 @@ namespace KTM3u8Downloader.Engines
                         long start = index * chunkSize;
                         long count = state.ChunkLength(index);
                         long end = start + count - 1;
+                        long writeOffset = protectCheckpoint ? Interlocked.Add(ref stagedLength, count) - count : start;
                         for (int attempt = 0; ; attempt++)
                         {
                             if (attempt > 0)
@@ -562,14 +669,15 @@ namespace KTM3u8Downloader.Engines
                                     RejectHtml(response.Content.Headers.ContentType?.MediaType);
                                     throw new RangeIgnoredException();
                                 }
-                                if (response.StatusCode is HttpStatusCode.PreconditionFailed or
-                                        HttpStatusCode.RequestedRangeNotSatisfiable ||
-                                    (response.IsSuccessStatusCode && DirectHttpCheckpoint.ResourceKey(result.TargetUri) != remote.Target) ||
-                                    (response.Content.Headers.ContentRange?.Length is long returnedLength && returnedLength != length))
-                                    throw new ResourceChangedException();
+                                if (response.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.RequestedRangeNotSatisfiable)
+                                    throw new ResourceChangedException((int)response.StatusCode);
                                 response.EnsureSuccessStatusCode();
                                 RejectHtml(response.Content.Headers.ContentType?.MediaType);
-                                ValidateRange(response, start, end, length);
+                                if (DirectHttpCheckpoint.ResourceKey(result.TargetUri) != remote.Target ||
+                                    (response.Content.Headers.ContentRange?.Length is long returnedLength && returnedLength != length))
+                                    throw new ResourceChangedException();
+                                try { ValidateRange(response, start, end, length); }
+                                catch (InvalidDataException) when (protectCheckpoint) { throw new ResourceChangedException(); }
                                 lock (validatorGate)
                                 {
                                     var tag = response.Headers.ETag;
@@ -599,13 +707,15 @@ namespace KTM3u8Downloader.Engines
                                 {
                                     if (read > count - written)
                                         throw new InvalidDataException("HTTP 分块响应超出请求范围。");
-                                    await WriteAsync(file, buffer.AsMemory(0, read), start + written,
+                                    await WriteAsync(file, buffer.AsMemory(0, read), writeOffset + written,
                                         stop.Token).ConfigureAwait(false);
                                     written += read;
                                 }
                                 if (written != count)
-                                    throw new InvalidDataException("HTTP 分块响应提前结束。");
-                                if (persist)
+                                    throw new EndOfStreamException("HTTP 分块响应提前结束。");
+                                if (protectCheckpoint)
+                                    stagedOffsets[index] = writeOffset;
+                                else if (persist)
                                 {
                                     lock (checkpointGate)
                                     {
@@ -674,9 +784,38 @@ namespace KTM3u8Downloader.Engines
                 return false;
             if (failures.TryDequeue(out var failure))
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
-            if (!persist)
+            if (protectCheckpoint)
+                await CommitProtectedRangesAsync(paths, state, file, stagedOffsets, ct).ConfigureAwait(false);
+            else if (!persist)
                 Disk(() => RandomAccess.FlushToDisk(file));
             return true;
+        }
+
+        private static async Task CommitProtectedRangesAsync(DirectHttpCheckpoint.Paths paths,
+            DirectHttpCheckpoint state, SafeFileHandle staging, ConcurrentDictionary<int, long> stagedOffsets,
+            CancellationToken ct)
+        {
+            using var output = Disk(() => File.OpenHandle(paths.Part, FileMode.Open,
+                FileAccess.Write, FileShare.None, FileOptions.Asynchronous));
+            var buffer = new byte[BufferSize];
+            foreach (var entry in stagedOffsets.OrderBy(entry => entry.Key))
+            {
+                long destination = entry.Key * state.ChunkSize;
+                long count = state.ChunkLength(entry.Key);
+                for (long copied = 0; copied < count;)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int read = Disk(() => RandomAccess.Read(staging,
+                        buffer.AsSpan(0, (int)Math.Min(buffer.Length, count - copied)), entry.Value + copied));
+                    if (read == 0)
+                        throw new LocalDiskException();
+                    await WriteAsync(output, buffer.AsMemory(0, read), destination + copied, ct).ConfigureAwait(false);
+                    copied += read;
+                }
+                state.MarkComplete(entry.Key);
+            }
+            Disk(() => RandomAccess.FlushToDisk(output));
+            Disk(() => paths.Save(state));
         }
 
         private static bool IsRetryable(Exception error) => error switch
@@ -727,7 +866,9 @@ namespace KTM3u8Downloader.Engines
                         written += read;
                         metrics.Confirm(read);
                     }
-                    if (expected.HasValue && expected.Value != written)
+                    if (expected.HasValue && expected.Value > written)
+                        throw new EndOfStreamException("HTTP 单流响应提前结束。");
+                    if (expected.HasValue && expected.Value < written)
                         throw new InvalidDataException("HTTP 单流响应长度不匹配。");
                     Disk(() => RandomAccess.FlushToDisk(file));
                     updateLength(written);
@@ -822,22 +963,16 @@ namespace KTM3u8Downloader.Engines
         internal static HttpClient CreateClient(CoreSettings settings, int timeoutSeconds, bool managedTransfer = false,
             bool useCookies = true)
         {
+            var proxy = settings.ResolveProxy();
             var handler = new HttpClientHandler
             {
                 AllowAutoRedirect = !managedTransfer,
                 UseCookies = useCookies,
                 AutomaticDecompression = managedTransfer ? DecompressionMethods.None :
-                    DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli
+                    DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
+                UseProxy = proxy.Mode != NetworkProxyMode.Direct,
+                Proxy = proxy.Mode == NetworkProxyMode.Custom ? new WebProxy(proxy.Address) : null
             };
-            if (settings.NoProxy)
-            {
-                handler.UseProxy = false;
-            }
-            else if (!string.IsNullOrWhiteSpace(settings.Proxy))
-            {
-                handler.Proxy = new WebProxy(settings.Proxy);
-                handler.UseProxy = true;
-            }
             return new HttpClient(handler) { Timeout = managedTransfer ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(timeoutSeconds) };
         }
 

@@ -35,8 +35,12 @@ namespace KTM3u8Downloader.Engines
 
         internal static bool IsVolume(string path) => IsNumericVolume(path) || ArchiveVolume.IsMatch(path);
 
-        public static EngineKind Resolve(string input, CoreSettings settings, CancellationToken ct)
+        public static EngineKind Resolve(string input, CoreSettings settings, CancellationToken ct, IProgress<CoreProgress> progress = null)
         {
+            if (settings?.RequireExistingCheckpointMatch == true &&
+                DirectHttpCheckpoint.Exists(settings.WorkDir, settings.TaskId))
+                return EngineKind.DirectHttp;
+
             string mode = settings?.EngineMode ?? "Auto";
             if (mode.Equals("HlsDash", StringComparison.OrdinalIgnoreCase)) return EngineKind.HlsDash;
             if (mode.Equals("DirectHttp", StringComparison.OrdinalIgnoreCase)) return EngineKind.DirectHttp;
@@ -63,9 +67,11 @@ namespace KTM3u8Downloader.Engines
                     return EngineKind.DirectHttp;
 
                 bool numericVolume = IsNumericVolume(path);
-                var detected = DirectHttpEngine.PeekEngine(uri, settings, numericVolume, ct);
+                var detected = DirectHttpEngine.PeekEngine(uri, settings, numericVolume, ct, progress);
                 if (detected.HasValue)
                     return detected.Value;
+                if (ct.IsCancellationRequested)
+                    return EngineKind.DirectHttp;
                 if (!numericVolume && (path.Contains(".m3u8", StringComparison.OrdinalIgnoreCase) ||
                                        path.Contains(".mpd", StringComparison.OrdinalIgnoreCase)))
                     return EngineKind.HlsDash;

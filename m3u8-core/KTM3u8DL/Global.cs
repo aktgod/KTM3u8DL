@@ -92,6 +92,11 @@ namespace KTM3u8Downloader
         public static void SetProxy(WebRequest webRequest)
         {
             var g_ProxyAddress = UseProxyAddress;
+            if (CoreHost.Mode == CoreRunMode.Library)
+            {
+                webRequest.Proxy = new WebProxy(g_ProxyAddress);
+                return;
+            }
             if (g_ProxyAddress.StartsWith("http://"))
             {
                 WebProxy proxy = new WebProxy(g_ProxyAddress);

@@ -237,7 +237,11 @@ namespace KTM3u8Downloader.NetCore
                 }
 
                 //Proxy
-                if (!string.IsNullOrEmpty(o.ProxyAddress))
+                if (CoreHost.Mode == CoreRunMode.Library)
+                {
+                    Global.UseProxyAddress = o.ProxyAddress ?? "";
+                }
+                else if (!string.IsNullOrEmpty(o.ProxyAddress))
                 {
                     var proxy = o.ProxyAddress;
                     if (proxy.StartsWith("http://"))

@@ -12,6 +12,7 @@ public sealed class TaskOptions
     public string WorkDir { get; set; } = "";
     public string Headers { get; set; } = "";
     public string Proxy { get; set; } = "";
+    public NetworkProxyMode ProxyMode { get; set; } = NetworkProxyMode.Inherit;
 
     public int MaxThreads { get; set; } = 32;
     public int MinThreads { get; set; } = 16;
@@ -39,6 +40,7 @@ public sealed class TaskOptions
     public int? HlsVodMaxConcurrency { get; set; }
     public int? YtdlpConcurrentFragments { get; set; }
     public long? YtdlpSpeedLimitBytesPerSecond { get; set; }
+    public bool RequireExistingCheckpointMatch { get; set; }
 
     public int PerTaskMaxThreads => Math.Max(2, MaxThreads / Math.Max(1, Concurrency));
 
@@ -72,6 +74,11 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
     private string _lastError = "";
     private bool _canResume;
     private string _name = "";
+    private string _sourcePageUrl = "";
+    private CoreFailureKind _failureKind = CoreFailureKind.None;
+    private int? _httpStatusCode;
+    private long _resumableBytes;
+    private long _resumableTotalBytes;
 
     public event PropertyChangedEventHandler PropertyChanged;
 
@@ -116,6 +123,8 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
             {
                 OnPropertyChanged(nameof(CanImmediateSalvage));
                 OnPropertyChanged(nameof(CanUpdateUrlAndResume));
+                OnPropertyChanged(nameof(CanRecaptureFromSource));
+                OnPropertyChanged(nameof(RecoveryHint));
             }
         }
     }
@@ -145,6 +154,8 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
                 OnPropertyChanged(nameof(IsIndeterminate));
                 OnPropertyChanged(nameof(CanResumeNow));
                 OnPropertyChanged(nameof(CanUpdateUrlAndResume));
+                OnPropertyChanged(nameof(CanRecaptureFromSource));
+                OnPropertyChanged(nameof(RecoveryHint));
             }
         }
     }
@@ -208,7 +219,62 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
             {
                 OnPropertyChanged(nameof(CanResumeNow));
                 OnPropertyChanged(nameof(CanUpdateUrlAndResume));
+                OnPropertyChanged(nameof(CanRecaptureFromSource));
+                OnPropertyChanged(nameof(RecoveryHint));
             }
+        }
+    }
+
+    public string SourcePageUrl
+    {
+        get => _sourcePageUrl;
+        set
+        {
+            if (SetField(ref _sourcePageUrl, value ?? ""))
+            {
+                OnPropertyChanged(nameof(CanRecaptureFromSource));
+                OnPropertyChanged(nameof(RecoveryHint));
+            }
+        }
+    }
+
+    public CoreFailureKind FailureKind
+    {
+        get => _failureKind;
+        set
+        {
+            if (SetField(ref _failureKind, value))
+                OnPropertyChanged(nameof(RecoveryHint));
+        }
+    }
+
+    public int? HttpStatusCode
+    {
+        get => _httpStatusCode;
+        set
+        {
+            if (SetField(ref _httpStatusCode, value))
+                OnPropertyChanged(nameof(RecoveryHint));
+        }
+    }
+
+    public long ResumableBytes
+    {
+        get => _resumableBytes;
+        set
+        {
+            if (SetField(ref _resumableBytes, Math.Max(0, value)))
+                OnPropertyChanged(nameof(RecoveryHint));
+        }
+    }
+
+    public long ResumableTotalBytes
+    {
+        get => _resumableTotalBytes;
+        set
+        {
+            if (SetField(ref _resumableTotalBytes, Math.Max(0, value)))
+                OnPropertyChanged(nameof(RecoveryHint));
         }
     }
 
@@ -267,6 +333,66 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
 
     public bool CanUpdateUrlAndResume => !IsActive && (CanResume || (EngineType == "DirectHttp" && Status is "已暂停" or "已停止" or "失败"));
 
+    public bool CanRecaptureFromSource => !IsActive && !string.IsNullOrWhiteSpace(SourcePageUrl) && (CanResume || (EngineType == "DirectHttp" && Status is "已暂停" or "已停止" or "失败"));
+
+    public string RecoveryHint
+    {
+        get
+        {
+            if (IsActive || Status is "成功" or "部分完成" or "已检查缺口")
+                return "";
+
+            var parts = new List<string>();
+            if (CanResume)
+            {
+                if (ResumableBytes > 0 && ResumableTotalBytes > 0)
+                    parts.Add($"已保留 {M3u8Core.FormatFileSize(ResumableBytes)} / {M3u8Core.FormatFileSize(ResumableTotalBytes)}");
+                else if (ResumableBytes > 0)
+                    parts.Add($"已保留 {M3u8Core.FormatFileSize(ResumableBytes)}");
+                else
+                    parts.Add("已保留断点");
+            }
+
+            string reason = FailureKind switch
+            {
+                CoreFailureKind.AuthOrExpired => HttpStatusCode.HasValue
+                    ? $"链接已过期或鉴权失效 (HTTP {HttpStatusCode.Value})"
+                    : "链接已过期或鉴权失效",
+                CoreFailureKind.RateLimited => "服务端限流 (HTTP 429)",
+                CoreFailureKind.DiskOrIo => "磁盘空间不足或本地写入失败",
+                CoreFailureKind.ResourceMismatch => "新链接与原断点校验不符（旧断点已保留）",
+                CoreFailureKind.Network => HttpStatusCode.HasValue
+                    ? $"网络中断或服务异常 (HTTP {HttpStatusCode.Value})"
+                    : "网络中断或连接超时",
+                _ => ""
+            };
+            if (!string.IsNullOrEmpty(reason))
+                parts.Add(reason);
+
+            string action = FailureKind switch
+            {
+                CoreFailureKind.AuthOrExpired => CanRecaptureFromSource
+                    ? "可点「回来源页重抓」或手动更新链接续传"
+                    : "请点「更新链接」重新获取后继续",
+                CoreFailureKind.RateLimited => "请稍候片刻再点「继续」",
+                CoreFailureKind.DiskOrIo => "请清理磁盘空间后点「继续」",
+                CoreFailureKind.ResourceMismatch => CanRecaptureFromSource
+                    ? "请回来源页确认同一文件后再续传"
+                    : "请确认同一文件的新链接后再续传",
+                CoreFailureKind.Network => CanResume ? "网络恢复后可点「继续」" : "可点击重试",
+                _ when CanResume && SourceRedacted => CanRecaptureFromSource
+                    ? "签名链接已脱敏，可点「回来源页重抓」或更新链接继续"
+                    : "签名链接已脱敏，请点「更新链接」继续",
+                _ when CanResume => "可随时点击「继续」恢复下载",
+                _ => ""
+            };
+            if (!string.IsNullOrEmpty(action))
+                parts.Add(action);
+
+            return parts.Count > 0 ? string.Join(" · ", parts) : "";
+        }
+    }
+
     /// <summary>
     /// 支持在下载过程中（无需等重试跑满）或已停止/失败状态下直接点击"手动兜底合并"（仅 HLS/DASH 切片任务可用）。
     /// </summary>
@@ -313,6 +439,11 @@ public sealed class TaskHistoryRecord
     public string OutputFilePath { get; set; } = "";
     public string ResolutionTag { get; set; } = "";
     public string DurationText { get; set; } = "";
+    public string SourcePageUrl { get; set; } = "";
+    public CoreFailureKind FailureKind { get; set; } = CoreFailureKind.None;
+    public int? HttpStatusCode { get; set; }
+    public long ResumableBytes { get; set; }
+    public long ResumableTotalBytes { get; set; }
     public DateTime AddedAt { get; set; }
     public TaskOptions Options { get; set; } = new();
 }

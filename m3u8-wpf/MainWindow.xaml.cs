@@ -49,6 +49,7 @@ public partial class MainWindow : FluentWindow
         _queue.Progress += OnCoreProgress;
         _queue.Finished += OnTaskFinished;
         SnifferPanel.DownloadRequested += OnSnifferDownloadRequested;
+        SnifferPanel.RecaptureCandidateSelected += OnSnifferRecaptureCandidateSelected;
 
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         _timer.Tick += Timer_Tick;
@@ -93,6 +94,11 @@ public partial class MainWindow : FluentWindow
     private async void Nav_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not Wpf.Ui.Controls.Button btn || btn.Tag is not string tag) return;
+        await SwitchToTabAsync(tag);
+    }
+
+    private async Task SwitchToTabAsync(string tag)
+    {
         _currentFilter = tag;
 
         NavAll.Appearance = tag == "All" ? ControlAppearance.Secondary : ControlAppearance.Transparent;
@@ -133,6 +139,8 @@ public partial class MainWindow : FluentWindow
         {
             foreach (var t in dlg.CreatedTasks)
             {
+                if (sourceItem != null && !string.IsNullOrWhiteSpace(sourceItem.PageUrl))
+                    t.SourcePageUrl = sourceItem.PageUrl;
                 _tasks.Insert(0, t);
                 _queue.Enqueue(t);
             }
@@ -161,11 +169,13 @@ public partial class MainWindow : FluentWindow
         {
             string cookiePath = await SnifferPanel.ExportCookiesAsync();
 
+            var resolvedProxy = FileHashService.ResolveEffectiveProxy(NetworkProxyMode.Inherit, "", _settings);
             var options = new TaskOptions
             {
                 WorkDir = _settings.WorkDir,
                 Headers = headers,
-                Proxy = _settings.Proxy,
+                Proxy = resolvedProxy.EffectiveProxy,
+                ProxyMode = resolvedProxy.EffectiveMode,
                 MaxThreads = int.TryParse(_settings.MaxThreads, out int mx) ? Math.Max(1, mx) : 32,
                 MinThreads = int.TryParse(_settings.MinThreads, out int mn) ? Math.Max(1, mn) : 16,
                 RetryCount = int.TryParse(_settings.RetryCount, out int rt) ? Math.Max(0, rt) : 15,
@@ -174,7 +184,7 @@ public partial class MainWindow : FluentWindow
                 BinaryMerge = _settings.BinaryMerge,
                 NoMerge = _settings.NoMerge,
                 DeleteTemp = _settings.DeleteTemp,
-                NoProxy = _settings.NoProxy,
+                NoProxy = resolvedProxy.EffectiveNoProxy,
                 AudioOnly = _settings.AudioOnly,
                 ParseOnly = _settings.ParseOnly,
                 FastStart = _settings.FastStart,
@@ -195,6 +205,7 @@ public partial class MainWindow : FluentWindow
             };
 
             var task = Services.TaskFactory.Create(item.Url, options, preferredName);
+            task.SourcePageUrl = item.PageUrl ?? "";
             task.Message = "来自网页嗅探（已附带请求头）";
             if (!item.IsDisposed && SnifferPanel.ContainsItem(item))
                 item.AttachTask(task);
@@ -357,17 +368,136 @@ public partial class MainWindow : FluentWindow
         if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
         if (task.IsActive) return;
 
-        string newUrl = PromptTextInput(
-            "更新下载链接并续传",
-            "粘贴新的直链下载地址（校验资源一致后将自动续传已下载进度）：",
-            task.SourceRedacted ? "" : task.Source);
-        if (string.IsNullOrWhiteSpace(newUrl)) return;
+        var res = PromptUpdateUrlAndProxy(task);
+        if (res == null) return;
 
-        task.Source = newUrl.Trim();
-        task.SourceRedacted = false;
-        _queue.EnqueueResume(task);
+        bool proxyChanged = res.Value.ProxyMode != task.Options.ProxyMode
+            || !string.Equals(res.Value.Proxy, task.Options.Proxy ?? "", StringComparison.Ordinal);
+
+        if (!string.IsNullOrWhiteSpace(res.Value.Url))
+        {
+            task.Source = res.Value.Url.Trim();
+            task.SourceRedacted = false;
+        }
+
+        var resolved = FileHashService.ResolveEffectiveProxy(res.Value.ProxyMode, res.Value.Proxy, _settings);
+        if (resolved.EffectiveMode == NetworkProxyMode.Custom && string.IsNullOrWhiteSpace(resolved.EffectiveProxy))
+        {
+            System.Windows.MessageBox.Show("已选择「自定义代理」，请填写代理地址。", "提示");
+            return;
+        }
+
+        task.Options.ProxyMode = resolved.EffectiveMode;
+        task.Options.Proxy = resolved.EffectiveProxy;
+        task.Options.NoProxy = resolved.EffectiveNoProxy;
+
+        // 更换链接或切换网络出口后，若存在原断点，先走新出口严格校验再续传
+        _queue.EnqueueResume(task, requireCheckpointMatch: task.CanResume || proxyChanged);
         TaskHistoryService.Save(_tasks);
         UpdateSummary();
+    }
+
+    private (string Url, NetworkProxyMode ProxyMode, string Proxy)? PromptUpdateUrlAndProxy(DownloadTaskItem task)
+    {
+        var input = new System.Windows.Controls.TextBox
+        {
+            Text = task.SourceRedacted ? "" : task.Source,
+            Margin = new Thickness(0, 6, 0, 10),
+            Padding = new Thickness(8, 6, 8, 6)
+        };
+
+        var cmbMode = new ComboBox { Margin = new Thickness(0, 6, 0, 10) };
+        cmbMode.Items.Add(new ComboBoxItem { Content = "跟随全局设置", Tag = NetworkProxyMode.Inherit });
+        cmbMode.Items.Add(new ComboBoxItem { Content = "系统代理", Tag = NetworkProxyMode.SystemProxy });
+        cmbMode.Items.Add(new ComboBoxItem { Content = "直连（不走代理）", Tag = NetworkProxyMode.Direct });
+        cmbMode.Items.Add(new ComboBoxItem { Content = "自定义代理", Tag = NetworkProxyMode.Custom });
+        cmbMode.SelectedIndex = task.Options.ProxyMode switch
+        {
+            NetworkProxyMode.SystemProxy => 1,
+            NetworkProxyMode.Direct => 2,
+            NetworkProxyMode.Custom => 3,
+            _ => 0
+        };
+
+        var proxyInput = new System.Windows.Controls.TextBox
+        {
+            Text = task.Options.Proxy ?? "",
+            Margin = new Thickness(0, 6, 0, 14),
+            Padding = new Thickness(8, 6, 8, 6),
+            IsEnabled = cmbMode.SelectedIndex == 3
+        };
+        cmbMode.SelectionChanged += (_, _) => proxyInput.IsEnabled = cmbMode.SelectedIndex == 3;
+
+        var okBtn = new System.Windows.Controls.Button { Content = "确定并校验续传", Width = 120, IsDefault = true, Margin = new Thickness(0, 0, 8, 0) };
+        var cancelBtn = new System.Windows.Controls.Button { Content = "取消", Width = 80, IsCancel = true };
+        var btnRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        btnRow.Children.Add(okBtn);
+        btnRow.Children.Add(cancelBtn);
+
+        var root = new StackPanel { Margin = new Thickness(16) };
+        root.Children.Add(new System.Windows.Controls.TextBlock { Text = "新下载地址（留空保持原链接；换链接或改代理将先校验原断点，不符时保留旧断点）：", TextWrapping = TextWrapping.Wrap });
+        root.Children.Add(input);
+        root.Children.Add(new System.Windows.Controls.TextBlock { Text = "本次续传网络出口：" });
+        root.Children.Add(cmbMode);
+        root.Children.Add(new System.Windows.Controls.TextBlock { Text = "自定义代理地址（选自定义代理时填写）：" });
+        root.Children.Add(proxyInput);
+        root.Children.Add(btnRow);
+
+        var dlg = new Window
+        {
+            Title = "更新下载链接 / 切换网络出口并续传",
+            Width = 560,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Owner = this,
+            Content = root
+        };
+        okBtn.Click += (_, _) => { dlg.DialogResult = true; dlg.Close(); };
+        if (dlg.ShowDialog() != true) return null;
+
+        var pickedMode = (cmbMode.SelectedItem as ComboBoxItem)?.Tag is NetworkProxyMode m ? m : NetworkProxyMode.Inherit;
+        if (string.IsNullOrWhiteSpace(input.Text) && task.SourceRedacted)
+            return null;
+        return (input.Text, pickedMode, proxyInput.Text.Trim());
+    }
+
+    private async void BtnTaskRecapture_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
+        if (!task.CanRecaptureFromSource) return;
+
+        await SwitchToTabAsync("Sniffer");
+        await SnifferPanel.StartRecaptureModeAsync(task);
+    }
+
+    private async void OnSnifferRecaptureCandidateSelected(DownloadTaskItem target, SniffedMediaItem candidate)
+    {
+        if (target == null || candidate == null || target.IsActive) return;
+
+        try
+        {
+            string cookiePath = await SnifferPanel.ExportCookiesAsync();
+            target.Source = candidate.Url;
+            target.SourceRedacted = false;
+            if (!string.IsNullOrWhiteSpace(candidate.Headers))
+                target.Options.Headers = candidate.Headers;
+            if (!string.IsNullOrWhiteSpace(cookiePath))
+                target.Options.CookieFile = cookiePath;
+            if (!string.IsNullOrWhiteSpace(candidate.PageUrl))
+                target.SourcePageUrl = candidate.PageUrl;
+
+            SnifferPanel.ExitRecaptureMode();
+            await SwitchToTabAsync("All");
+            _queue.EnqueueResume(target, requireCheckpointMatch: target.CanResume);
+            TaskHistoryService.Save(_tasks);
+            UpdateSummary();
+            AppendGlobalLog($"[{target.Id}] >>> 已从来源页重新捕获候选链接，准备校验并续传");
+        }
+        catch (Exception ex)
+        {
+            AppendGlobalLog($"[{target.Id}] >>> 重抓续传启动失败：{ex.Message}");
+        }
     }
 
     private string PromptTextInput(string title, string prompt, string defaultText)
@@ -440,6 +570,88 @@ public partial class MainWindow : FluentWindow
         {
             System.Windows.MessageBox.Show("无法打开视频文件：" + ex.Message, "提示");
         }
+    }
+
+    private void BtnTaskHash_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.Tag is not DownloadTaskItem task) return;
+        if (!task.CanOpenOutput) return;
+
+        var cts = new CancellationTokenSource();
+        var txtStatus = new System.Windows.Controls.TextBlock { Text = $"正在流式计算 {Path.GetFileName(task.OutputFilePath)} 的 SHA-256...", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
+        var bar = new ProgressBar { Height = 6, Minimum = 0, Maximum = 100, Margin = new Thickness(0, 0, 0, 10) };
+        var txtComputed = new System.Windows.Controls.TextBox { IsReadOnly = true, FontFamily = new System.Windows.Media.FontFamily("Consolas"), Padding = new Thickness(8, 6, 8, 6), Margin = new Thickness(0, 0, 0, 10) };
+        var txtExpected = new System.Windows.Controls.TextBox { FontFamily = new System.Windows.Media.FontFamily("Consolas"), Padding = new Thickness(8, 6, 8, 6), Margin = new Thickness(0, 4, 0, 8) };
+        var txtCompare = new System.Windows.Controls.TextBlock { Text = "粘贴官方/发布页提供的 SHA-256 可即时比对（支持忽略空格与大小写）", FontSize = 12, Opacity = 0.75, Margin = new Thickness(0, 0, 0, 12) };
+
+        var btnCopy = new System.Windows.Controls.Button { Content = "复制 SHA-256", Width = 110, IsEnabled = false, Margin = new Thickness(0, 0, 8, 0) };
+        var btnClose = new System.Windows.Controls.Button { Content = "取消 / 关闭", Width = 96, IsCancel = true };
+        var btnRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        btnRow.Children.Add(btnCopy);
+        btnRow.Children.Add(btnClose);
+
+        void UpdateCompare()
+        {
+            if (string.IsNullOrWhiteSpace(txtComputed.Text)) return;
+            txtCompare.Text = FileHashService.CompareHash(txtComputed.Text, txtExpected.Text) switch
+            {
+                HashCompareStatus.Match => "✅ 校验匹配：文件与预期 SHA-256 完全一致",
+                HashCompareStatus.Mismatch => "❌ 校验不匹配：文件内容与预期 SHA-256 不一致",
+                HashCompareStatus.InvalidExpected => "⚠️ 预期哈希格式无效（需要 64 位十六进制 SHA-256）",
+                _ => "已计算完成，可粘贴预期 SHA-256 进行比对"
+            };
+        }
+
+        txtExpected.TextChanged += (_, _) => UpdateCompare();
+        btnCopy.Click += (_, _) => { try { Clipboard.SetText(txtComputed.Text); } catch { } };
+
+        var root = new StackPanel { Margin = new Thickness(16) };
+        root.Children.Add(txtStatus);
+        root.Children.Add(bar);
+        root.Children.Add(txtComputed);
+        root.Children.Add(new System.Windows.Controls.TextBlock { Text = "预期 SHA-256（可选比对）：", FontSize = 12 });
+        root.Children.Add(txtExpected);
+        root.Children.Add(txtCompare);
+        root.Children.Add(btnRow);
+
+        var dlg = new Window
+        {
+            Title = $"SHA-256 文件校验 - {task.DisplayName}",
+            Width = 600,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Owner = this,
+            Content = root
+        };
+        dlg.Closed += (_, _) => { try { cts.Cancel(); cts.Dispose(); } catch { } };
+        btnClose.Click += (_, _) => dlg.Close();
+
+        var prog = new Progress<double>(pct => bar.Value = pct);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                string hex = await FileHashService.ComputeSha256Async(task.OutputFilePath, prog, cts.Token);
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    txtComputed.Text = hex;
+                    txtStatus.Text = $"计算完成（{M3u8Core.FormatFileSize(new FileInfo(task.OutputFilePath).Length)}）：";
+                    btnCopy.IsEnabled = true;
+                    btnClose.Content = "关闭";
+                    UpdateCompare();
+                });
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                _ = Dispatcher.BeginInvoke(() => txtStatus.Text = "计算失败：" + ex.Message);
+            }
+        });
+
+        dlg.ShowDialog();
     }
 
     private void BtnTaskLocate_Click(object sender, RoutedEventArgs e)
@@ -602,7 +814,11 @@ public partial class MainWindow : FluentWindow
         }
         else if (!string.IsNullOrWhiteSpace(p.Stage))
         {
-            if (p.Stage.Contains("限速"))
+            if (p.Stage.Equals("RateLimitCooldown", StringComparison.OrdinalIgnoreCase))
+                task.Message = "服务端限流 (429)，正在共享冷却等待...";
+            else if (p.Stage.Contains("冷却") || p.Stage.Contains("限流"))
+                task.Message = p.Stage;
+            else if (p.Stage.Contains("限速"))
                 task.Message = "限速等待中...";
         }
     }
@@ -626,15 +842,24 @@ public partial class MainWindow : FluentWindow
             }
 
             var lastRes = task.Core.LastResult;
+            task.Options.RequireExistingCheckpointMatch = false;
             if (!string.IsNullOrWhiteSpace(lastRes?.EngineUsed))
                 task.EngineType = lastRes.EngineUsed;
 
-            bool hasCheckpoint = lastRes?.CanResume == true
-                || (task.EngineType == "DirectHttp" && M3u8Core.HasDirectHttpCheckpoint(task.WorkDir, task.TaskId));
+            var cpInfo = task.EngineType == "DirectHttp"
+                ? M3u8Core.GetDirectHttpCheckpointInfo(task.WorkDir, task.TaskId)
+                : null;
+            bool hasCheckpoint = lastRes?.CanResume == true || cpInfo != null;
+            long resumableBytes = lastRes?.ResumableBytes > 0 ? lastRes.ResumableBytes : (cpInfo?.DownloadedBytes ?? 0);
+            long resumableTotal = lastRes?.ResumableTotalBytes > 0 ? lastRes.ResumableTotalBytes : (cpInfo?.TotalBytes ?? 0);
 
             if (task.Cancelled)
             {
                 task.CanResume = hasCheckpoint;
+                task.FailureKind = CoreFailureKind.Canceled;
+                task.HttpStatusCode = null;
+                task.ResumableBytes = resumableBytes;
+                task.ResumableTotalBytes = resumableTotal;
                 task.Status = hasCheckpoint ? "已暂停" : "已停止";
                 task.Speed = "";
                 task.Message = hasCheckpoint
@@ -649,13 +874,17 @@ public partial class MainWindow : FluentWindow
             if (code != 0 || task.Failed)
             {
                 task.CanResume = hasCheckpoint;
+                task.FailureKind = lastRes?.FailureKind ?? (lastRes?.IsDiskFullError == true ? CoreFailureKind.DiskOrIo : CoreFailureKind.Unknown);
+                task.HttpStatusCode = lastRes?.HttpStatusCode;
+                task.ResumableBytes = resumableBytes;
+                task.ResumableTotalBytes = resumableTotal;
                 task.Status = "失败";
                 task.Speed = "";
-                if (lastRes?.IsDiskFullError == true)
+                if (lastRes?.IsDiskFullError == true || task.FailureKind == CoreFailureKind.DiskOrIo)
                 {
                     task.Message = hasCheckpoint
                         ? "磁盘空间不足或写入失败（断点已保留，清理空间后可继续）"
-                        : (!string.IsNullOrWhiteSpace(lastRes.Message) ? lastRes.Message : "磁盘空间不足或写入失败");
+                        : (!string.IsNullOrWhiteSpace(lastRes?.Message) ? lastRes.Message : "磁盘空间不足或写入失败");
                 }
                 else
                 {
@@ -678,6 +907,10 @@ public partial class MainWindow : FluentWindow
             }
 
             task.CanResume = false;
+            task.FailureKind = CoreFailureKind.None;
+            task.HttpStatusCode = null;
+            task.ResumableBytes = 0;
+            task.ResumableTotalBytes = 0;
             task.Status = "成功";
             task.Speed = "";
             task.ProgressPercent = 100;
@@ -826,6 +1059,13 @@ public partial class MainWindow : FluentWindow
         SetRetry.Text = _settings.RetryCount;
         SetTimeout.Text = _settings.TimeOut;
         SetProxy.Text = _settings.Proxy;
+        var effectiveAppProxy = FileHashService.ResolveEffectiveProxy(NetworkProxyMode.Inherit, "", _settings);
+        SetProxyMode.SelectedIndex = effectiveAppProxy.EffectiveMode switch
+        {
+            NetworkProxyMode.Direct => 1,
+            NetworkProxyMode.Custom => 2,
+            _ => 0
+        };
         SetHeaders.Text = _settings.Headers;
 
         SetDirectHttpConcurrency.Text = _settings.DirectHttpMaxConcurrency.ToString();
@@ -882,6 +1122,12 @@ public partial class MainWindow : FluentWindow
         _settings.RetryCount = SetRetry.Text.Trim();
         _settings.TimeOut = SetTimeout.Text.Trim();
         _settings.Proxy = SetProxy.Text.Trim();
+        _settings.ProxyMode = SetProxyMode.SelectedIndex switch
+        {
+            1 => NetworkProxyMode.Direct,
+            2 => NetworkProxyMode.Custom,
+            _ => NetworkProxyMode.SystemProxy
+        };
         _settings.Headers = SetHeaders.Text.Trim();
 
         if (int.TryParse(SetDirectHttpConcurrency.Text.Trim(), out int dh))
@@ -903,7 +1149,9 @@ public partial class MainWindow : FluentWindow
         _settings.BinaryMerge = SetBinaryMerge.IsChecked == true;
         _settings.NoMerge = SetNoMerge.IsChecked == true;
         _settings.DeleteTemp = SetDelTemp.IsChecked == true;
-        _settings.NoProxy = SetNoProxy.IsChecked == true;
+        _settings.NoProxy = _settings.ProxyMode == NetworkProxyMode.Direct || SetNoProxy.IsChecked == true;
+        if (_settings.NoProxy)
+            _settings.ProxyMode = NetworkProxyMode.Direct;
         _settings.AudioOnly = SetAudioOnly.IsChecked == true;
         _settings.FastStart = SetFastStart.IsChecked == true;
         _settings.DisableDate = SetDisableDate.IsChecked == true;
@@ -992,6 +1240,7 @@ public partial class MainWindow : FluentWindow
                 TaskHistoryService.Save(_tasks);
                 _settings.Save();
                 SnifferPanel.DownloadRequested -= OnSnifferDownloadRequested;
+                SnifferPanel.RecaptureCandidateSelected -= OnSnifferRecaptureCandidateSelected;
                 SnifferPanel.Cleanup();
                 _closingCompleted = true;
                 _closingInProgress = false;

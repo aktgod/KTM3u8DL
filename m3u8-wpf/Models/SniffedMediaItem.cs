@@ -8,6 +8,7 @@ public sealed class SniffedMediaItem : INotifyPropertyChanged, IDisposable
     private DownloadTaskItem _linkedTask;
     private bool _isEnqueuing;
     private bool _disposed;
+    private bool _isRecaptureMode;
 
     public event PropertyChangedEventHandler PropertyChanged;
 
@@ -18,9 +19,55 @@ public sealed class SniffedMediaItem : INotifyPropertyChanged, IDisposable
     public string MediaType { get; set; } = "M3U8";
     public string Headers { get; set; } = "";
     public string ContentType { get; set; } = "";
+    public bool IsLikelySegment { get; set; }
     public DateTime CapturedAt { get; set; } = DateTime.Now;
 
     public string TimeText => CapturedAt.ToString("HH:mm:ss");
+
+    public string PageGroupKey
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(PageTitle))
+                return PageTitle.Trim();
+            if (Uri.TryCreate(PageUrl, UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host))
+                return uri.Host;
+            if (Uri.TryCreate(Url, UriKind.Absolute, out var mediaUri) && !string.IsNullOrWhiteSpace(mediaUri.Host))
+                return mediaUri.Host;
+            return "其他来源";
+        }
+    }
+
+    public bool IsRecaptureMode
+    {
+        get => _isRecaptureMode;
+        set
+        {
+            if (_isRecaptureMode == value) return;
+            _isRecaptureMode = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public static bool ClassifyLikelySegment(string url, string contentType = "")
+    {
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        string clean = url.Split('?')[0].Split('#')[0].ToLowerInvariant();
+
+        // 主清单永不归类为分片
+        if (clean.EndsWith(".m3u8") || clean.EndsWith(".mpd"))
+            return false;
+
+        // 不对 .ts 一刀切折叠，避免误伤完整 TS 直链或直播源
+        if (clean.EndsWith(".ts"))
+            return false;
+
+        // .m4s / CMAF 分片属于强分片信号
+        if (clean.EndsWith(".m4s") || clean.EndsWith(".cmfv") || clean.EndsWith(".cmfa") || clean.EndsWith(".m4f"))
+            return true;
+
+        return false;
+    }
 
     public string DisplayTitle =>
         !string.IsNullOrWhiteSpace(SuggestedFileName) ? SuggestedFileName :

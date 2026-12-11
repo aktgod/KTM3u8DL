@@ -6,11 +6,12 @@ using System.Threading;
 
 namespace KTM3u8Downloader;
 
-internal sealed class DownloadMetrics(string engine, int taskLimit, int hostCount = 1)
+internal sealed class DownloadMetrics(string engine, int taskLimit, int hostCount = 1, Action onCooldown = null)
 {
     private int active;
     private int pending;
     private int retrying;
+    private int coolingDown;
     private int failed;
     private long received;
     private long confirmed;
@@ -30,6 +31,13 @@ internal sealed class DownloadMetrics(string engine, int taskLimit, int hostCoun
     public void StartedChunk() => Interlocked.Decrement(ref pending);
     public void BeginRetry() => Interlocked.Increment(ref retrying);
     public void EndRetry() => Interlocked.Decrement(ref retrying);
+    public bool IsWaitingForCooldown => Volatile.Read(ref coolingDown) > 0;
+    public void BeginCooldown()
+    {
+        Interlocked.Increment(ref coolingDown);
+        onCooldown?.Invoke();
+    }
+    public void EndCooldown() => Interlocked.Decrement(ref coolingDown);
     public void Failed() => Interlocked.Increment(ref failed);
     public void Error(Exception ex) => Volatile.Write(ref lastError, Summarize(ex));
 

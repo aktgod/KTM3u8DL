@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -22,6 +23,7 @@ internal sealed class DownloadSession
 
     private readonly object gate = new();
     private readonly Dictionary<string, int> hosts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> cooldowns = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<string> waiting = new();
     private CoreSessionOptions options = new();
     private TaskCompletionSource changed = NewSignal();
@@ -78,47 +80,104 @@ internal sealed class DownloadSession
     public async ValueTask<Lease> AcquireAsync(Uri uri, DownloadMetrics metrics, CancellationToken ct)
     {
         var host = uri.IdnHost;
-        LinkedListNode<string> request;
-        lock (gate)
-            request = waiting.AddLast(host);
+        LinkedListNode<string> request = null;
+        bool coolingDown = false;
         try
         {
             while (true)
             {
                 Task signal;
+                TimeSpan? cooldown = null;
+                bool enteredCooldown = false;
                 lock (gate)
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (active < options.GlobalMaxConcurrentRequests)
+                    long now = Stopwatch.GetTimestamp();
+                    if (cooldowns.GetValueOrDefault(host) > now)
                     {
-                        var eligible = waiting.First;
-                        while (eligible != null && hosts.GetValueOrDefault(eligible.Value) >= options.PerHostMaxConcurrentRequests)
-                            eligible = eligible.Next;
-                        if (eligible == request)
+                        if (request != null)
                         {
                             waiting.Remove(request);
-                            active++;
-                            hosts[host] = hosts.GetValueOrDefault(host) + 1;
-                            metrics?.RequestStarted();
+                            request = null;
                             Wake();
-                            return new Lease(this, host, metrics);
+                        }
+                        enteredCooldown = !coolingDown;
+                        coolingDown = true;
+                        cooldown = Stopwatch.GetElapsedTime(now, cooldowns[host]);
+                    }
+                    else
+                    {
+                        cooldowns.Remove(host);
+                        if (coolingDown)
+                            metrics?.EndCooldown();
+                        coolingDown = false;
+                        request ??= waiting.AddLast(host);
+                        if (active < options.GlobalMaxConcurrentRequests)
+                        {
+                            var eligible = waiting.First;
+                            while (eligible != null &&
+                                (hosts.GetValueOrDefault(eligible.Value) >= options.PerHostMaxConcurrentRequests ||
+                                 cooldowns.GetValueOrDefault(eligible.Value) > now))
+                                eligible = eligible.Next;
+                            if (eligible == request)
+                            {
+                                waiting.Remove(request);
+                                active++;
+                                hosts[host] = hosts.GetValueOrDefault(host) + 1;
+                                metrics?.RequestStarted();
+                                Wake();
+                                return new Lease(this, host, metrics);
+                            }
                         }
                     }
                     signal = changed.Task;
                 }
-                await signal.WaitAsync(ct).ConfigureAwait(false);
+                if (enteredCooldown)
+                    metrics?.BeginCooldown();
+                if (cooldown is TimeSpan remaining)
+                {
+                    var delay = remaining < TimeSpan.FromMilliseconds(1) ? TimeSpan.FromMilliseconds(1) : remaining;
+                    try { await signal.WaitAsync(delay, ct).ConfigureAwait(false); }
+                    catch (TimeoutException) { }
+                }
+                else
+                    await signal.WaitAsync(ct).ConfigureAwait(false);
             }
         }
         finally
         {
             lock (gate)
             {
-                if (request.List != null)
+                if (request?.List != null)
                 {
                     waiting.Remove(request);
                     Wake();
                 }
             }
+            if (coolingDown)
+                metrics?.EndCooldown();
+        }
+    }
+
+    private void RegisterCooldown(string host, RetryConditionHeaderValue retryAfter)
+    {
+        var duration = retryAfter?.Delta ?? retryAfter?.Date - DateTimeOffset.UtcNow;
+        if (duration is not { } delay || delay <= TimeSpan.Zero)
+            return;
+
+        lock (gate)
+        {
+            long now = Stopwatch.GetTimestamp();
+            long deadline = now + (long)Math.Ceiling(Math.Min(120, delay.TotalSeconds) * Stopwatch.Frequency);
+            if (deadline <= cooldowns.GetValueOrDefault(host))
+                return;
+            foreach (var entry in cooldowns)
+            {
+                if (entry.Value <= now)
+                    cooldowns.Remove(entry.Key);
+            }
+            cooldowns[host] = deadline;
+            Wake();
         }
     }
 
@@ -260,6 +319,9 @@ internal sealed class DownloadSession
                 {
                     throw new TimeoutException("等待 HTTP 响应超时");
                 }
+
+                if (message.StatusCode == HttpStatusCode.TooManyRequests)
+                    RegisterCooldown(uri.IdnHost, message.Headers.RetryAfter);
 
                 if ((int)message.StatusCode is 301 or 302 or 303 or 307 or 308 &&
                     message.Headers.Location is Uri location)

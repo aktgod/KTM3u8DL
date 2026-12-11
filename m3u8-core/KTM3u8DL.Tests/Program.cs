@@ -26,10 +26,15 @@ internal static class Program
             ("routing, suffixes and HTML rejection", Sync(TestRouting)),
             ("restart recovery with one Range worker", TestRestart),
             ("resume safety boundaries", Sync(TestResumeBoundaries)),
+            ("protected signed URL refresh and exact checkpoint snapshot", Sync(TestProtectedResume)),
+            ("protected resource mismatch leaves original files intact", Sync(TestProtectedMismatch)),
+            ("structured direct HTTP failures retain committed bytes", Sync(TestFailureDetails)),
             ("uncommitted data and checkpoint crash window", Sync(TestCrashWindow)),
             ("Netscape scope and redirect credential isolation", Sync(TestCookies)),
             ("disk I/O isolation, free-space check and network retry", Sync(TestDiskAndNetwork)),
-            ("single-stream retry and incremental progress", Sync(TestSingleStream))
+            ("single-stream retry and incremental progress", Sync(TestSingleStream)),
+            ("task proxy modes agree across routing, probing and download", Sync(TestProxyModes)),
+            ("shared Retry-After cooldown leaves other hosts unblocked and can be canceled", TestSharedCooldown)
         ];
         int failed = 0;
         foreach (var suite in suites)
@@ -283,6 +288,148 @@ internal static class Program
         }
     }
 
+    private static void TestProtectedResume(string dir)
+    {
+        using var pause = new PauseGate();
+        using var server = new LoopbackServer((request, response) => pause.Intercept(request, response)
+            ? Task.CompletedTask : LoopbackServer.FileAsync(request, response, LargeFile));
+        var settings = Settings(dir, "protected");
+        Check(M3u8Core.GetDirectHttpCheckpointInfo(dir, "") == null &&
+            M3u8Core.GetDirectHttpCheckpointInfo(dir, settings.TaskId) == null, "An absent checkpoint was reported.");
+        var state = Pause(server.Url("/archive.bin?sig=old"), settings, pause);
+        int last = state.ChunkCount - 1;
+        int lastSize = checked((int)state.ChunkLength(last));
+        Check(lastSize < state.ChunkSize, "The progress fixture must include a short final chunk.");
+        using (var file = File.OpenWrite(Part(dir, settings.TaskId)))
+        {
+            file.Position = LargeFile.Length - lastSize;
+            file.Write(LargeFile.AsSpan(^lastSize));
+        }
+        state.MarkComplete(last);
+        File.WriteAllText(State(dir, settings.TaskId), JsonSerializer.Serialize(state));
+        var info = M3u8Core.GetDirectHttpCheckpointInfo(dir, settings.TaskId);
+        Check(info != null && info.FileName == "archive.bin" && info.DownloadedBytes == state.ChunkSize + lastSize &&
+            info.TotalBytes == LargeFile.Length && info.CompletedChunks == 2 && info.TotalChunks == state.ChunkCount,
+            "The checkpoint snapshot miscounted noncontiguous chunks or the short final chunk.");
+
+        int requestsBefore = server.Requests.Count;
+        settings.RequireExistingCheckpointMatch = true;
+        settings.ProxyMode = NetworkProxyMode.Custom;
+        var invalidProxy = M3u8Core.Download(server.Url("/archive.bin?sig=fresh"), settings);
+        CheckFailure(invalidProxy, CoreFailureKind.Unknown, null, info!.DownloadedBytes, info.TotalBytes);
+        Check(server.Requests.Count == requestsBefore, "An invalid proxy configuration touched the origin during resume.");
+        settings.ProxyMode = NetworkProxyMode.Inherit;
+        settings.DirectHttpMaxConcurrency = 3;
+        var result = M3u8Core.Download(server.Url("/archive.bin?sig=fresh"), settings);
+        CheckFile(result, LargeFile, "archive.bin");
+        var chunks = server.Requests.Skip(requestsBefore).Where(request => request.IsChunk).ToArray();
+        Check(chunks.Length == state.ChunkCount - 2 &&
+            chunks.Any(request => request.Range!.StartsWith($"bytes={state.ChunkSize}-")) &&
+            chunks.All(request => !request.Range!.StartsWith("bytes=0-") &&
+                !request.Range.StartsWith($"bytes={last * state.ChunkSize}-")) &&
+            chunks.All(request => request.IfMatch == "\"stable\""), "The refreshed link did not reuse the validated checkpoint.");
+        Check(result.FailureKind == CoreFailureKind.None && result.HttpStatusCode == null &&
+            !result.CanResume && result.ResumableBytes == 0 && result.ResumableTotalBytes == 0 &&
+            M3u8Core.GetDirectHttpCheckpointInfo(dir, settings.TaskId) == null, "The completed transfer still reported recovery state.");
+    }
+
+    private static void TestProtectedMismatch(string dir)
+    {
+        using var pause = new PauseGate();
+        int lateChunks = 0;
+        using var server = new LoopbackServer((request, response) =>
+        {
+            string query = request.Uri.Query;
+            if (query == "?old" && pause.Intercept(request, response))
+                return Task.CompletedTask;
+            if (request.IsChunk && (query == "?condition" ||
+                (query == "?late-change" && Interlocked.Increment(ref lateChunks) == 2)))
+            {
+                response.StatusCode = 412;
+                return Task.CompletedTask;
+            }
+            if (query != "?missing-date")
+                response.Headers["Last-Modified"] = query == "?changed-date"
+                    ? "Thu, 02 Jan 2020 00:00:00 GMT" : "Wed, 01 Jan 2020 00:00:00 GMT";
+            return LoopbackServer.FileAsync(request, response, query == "?length" ? DifferentLength : LargeFile,
+                tag: null, ignoreRange: query == "?no-range" || (query == "?late-range" && request.IsChunk));
+        });
+        var settings = Settings(dir, "protected-mismatch");
+        var state = Pause(server.Url("/original.bin?old"), settings, pause);
+        string statePath = State(dir, settings.TaskId);
+        string partPath = Part(dir, settings.TaskId);
+        byte[] originalState = File.ReadAllBytes(statePath);
+        byte[] originalPart = File.ReadAllBytes(partPath);
+        settings.RequireExistingCheckpointMatch = true;
+        settings.KeepPartialOnCancelOrFailure = false;
+
+        foreach (string path in new[] { "/original.bin?length", "/other.m3u8", "/original.bin?no-range",
+            "/original.bin?missing-date", "/original.bin?changed-date", "/original.bin?condition",
+            "/original.bin?late-range", "/original.bin?late-change" })
+        {
+            int requestsBefore = server.Requests.Count;
+            var result = M3u8Core.Download(server.Url(path), settings, saveName: "new.bin");
+            int? status = path.EndsWith("?condition") || path.EndsWith("?late-change") ? 412 : null;
+            CheckFailure(result, CoreFailureKind.ResourceMismatch, status,
+                state.ChunkSize, state.Length);
+            Check(result.EngineUsed == "DirectHttp" && result.Message.Contains("已保留原有断点") &&
+                File.ReadAllBytes(statePath).SequenceEqual(originalState) &&
+                File.ReadAllBytes(partPath).SequenceEqual(originalPart) && !File.Exists(partPath + ".resume"),
+                $"Mismatch changed the original files or left staging data for {path}.");
+            Check(server.Requests.Skip(requestsBefore).All(request => !request.IsFullGet),
+                $"Protected mode fell back to a full transfer for {path}.");
+        }
+        Check(lateChunks == 2, "The late mismatch was not exercised after a valid response.");
+    }
+
+    private static void TestFailureDetails(string dir)
+    {
+        using var pause = new PauseGate();
+        using var server = new LoopbackServer((request, response) =>
+        {
+            string query = request.Uri.Query;
+            if (query == "?old" && pause.Intercept(request, response))
+                return Task.CompletedTask;
+            if (request.Method != "HEAD" && int.TryParse(query.TrimStart('?'), out int status))
+            {
+                response.StatusCode = status;
+                return Task.CompletedTask;
+            }
+            if (query == "?timeout" && request.IsChunk)
+                return Task.Delay(TimeSpan.FromSeconds(3));
+            return LoopbackServer.FileAsync(request, response, LargeFile);
+        });
+        var settings = Settings(dir, "failure-details");
+        var state = Pause(server.Url("/archive.bin?old"), settings, pause);
+        settings.RequireExistingCheckpointMatch = true;
+        settings.RetryCount = "0";
+        foreach (var (status, kind) in new[] { (401, CoreFailureKind.AuthOrExpired), (403, CoreFailureKind.AuthOrExpired),
+            (410, CoreFailureKind.AuthOrExpired), (429, CoreFailureKind.RateLimited), (501, CoreFailureKind.Network),
+            (503, CoreFailureKind.Network),
+            (404, CoreFailureKind.Unknown) })
+        {
+            var result = M3u8Core.Download(server.Url($"/archive.bin?{status}"), settings);
+            CheckFailure(result, kind, status, state.ChunkSize, state.Length);
+        }
+        settings.TimeOut = "1";
+        var timedOut = M3u8Core.Download(server.Url("/archive.bin?timeout"), settings);
+        CheckFailure(timedOut, CoreFailureKind.Network, null, state.ChunkSize, state.Length);
+
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        var canceled = M3u8Core.Download(server.Url("/archive.bin?fresh"), settings, cancellationToken: stop.Token);
+        CheckFailure(canceled, CoreFailureKind.Canceled, null, state.ChunkSize, state.Length);
+        Check(canceled.Canceled && canceled.ExitCode == -2, "Cancellation did not preserve the existing result contract.");
+    }
+
+    private static void CheckFailure(CoreResult result, CoreFailureKind kind, int? status, long retained, long length)
+    {
+        Check(!result.Success && result.FailureKind == kind && result.HttpStatusCode == status &&
+            result.CanResume && result.ResumableBytes == retained && result.ResumableTotalBytes == length,
+            $"Expected {kind} ({status}) and {retained}/{length} retained bytes, got {result.FailureKind} " +
+            $"({result.HttpStatusCode}) and {result.ResumableBytes}/{result.ResumableTotalBytes}: {result.Message}.");
+    }
+
     private static void TestCrashWindow(string dir)
     {
         using var stop = new PauseGate();
@@ -420,7 +567,8 @@ internal static class Program
         try
         {
             var disk = M3u8Core.Download(server.Url("/disk.bin"), settings);
-            Check(disk.IsDiskFullError && disk.CanResume && writeAttempts == 1,
+            Check(disk.IsDiskFullError && disk.FailureKind == CoreFailureKind.DiskOrIo && disk.HttpStatusCode == null &&
+                disk.CanResume && disk.ResumableBytes > 0 && disk.ResumableTotalBytes == LargeFile.Length && writeAttempts == 1,
                 $"Local checkpoint I/O was retried as network I/O or wasn't resumable: {disk.Message}, attempts={writeAttempts}.");
         }
         finally { busy?.Dispose(); }
@@ -430,7 +578,8 @@ internal static class Program
         Check(transientAttempts == 2, "Transient network failure did not retry the original chunk once.");
 
         var space = M3u8Core.Download(server.Url("/unallocatable.bin"), settings);
-        Check(space.IsDiskFullError && !space.CanResume && !File.Exists(Part(dir, settings.TaskId)),
+        Check(space.IsDiskFullError && space.FailureKind == CoreFailureKind.DiskOrIo && !space.CanResume &&
+            space.ResumableBytes == 0 && space.ResumableTotalBytes == 0 && !File.Exists(Part(dir, settings.TaskId)),
             $"Insufficient space was not detected before allocation: {space.Message}.");
 
         using var stop = new PauseGate();
@@ -472,5 +621,130 @@ internal static class Program
         CheckFile(result, LargeFile);
         Check(fullAttempts == 2 && sawPartial.Task.IsCompletedSuccessfully,
             "Single-stream retries or real-time byte progress were missing.");
+    }
+
+    private static void TestProxyModes(string dir)
+    {
+        using var server = new LoopbackServer((request, response) =>
+            LoopbackServer.FileAsync(request, response, SmallFile));
+        var settings = Settings(dir, "proxy");
+        settings.NoProxy = false;
+        settings.Proxy = "http://127.0.0.1:1";
+        settings.ProxyMode = NetworkProxyMode.Direct;
+        string url = server.Url("/extensionless");
+        Check(DirectHttpEngine.PeekEngine(new Uri(url), settings, false, CancellationToken.None) == EngineKind.DirectHttp,
+            "The auto-router's HTTP probe did not bypass the configured proxy.");
+        var probe = M3u8Core.Probe(url, settings);
+        Check(probe.Success && probe.EngineDetected == "DirectHttp", $"Direct probing failed: {probe.Error}.");
+        CheckFile(M3u8Core.Download(url, settings), SmallFile);
+        var options = M3u8Core.BuildOptions("test.m3u8", settings, "");
+        Check(options.NoProxy && options.ProxyAddress == "", "Direct proxy policy did not reach HLS/DASH.");
+
+        settings.ProxyMode = NetworkProxyMode.Custom;
+        settings.NoProxy = true;
+        options = M3u8Core.BuildOptions("test.m3u8", settings, "");
+        Check(!options.NoProxy && options.ProxyAddress == settings.Proxy,
+            "An explicit custom proxy was overridden by the legacy NoProxy field.");
+        int originalRequests = server.Requests.Count;
+        var proxied = DirectHttpEngine.Probe(url, settings, CancellationToken.None);
+        Check(!proxied.Success && server.Requests.Count == originalRequests,
+            "The unreachable Custom proxy silently sent the probe directly to the origin.");
+
+        settings.ProxyMode = NetworkProxyMode.SystemProxy;
+        options = M3u8Core.BuildOptions("test.m3u8", settings, "");
+        Check(!options.NoProxy && options.ProxyAddress == "", "System proxy did not clear the legacy overrides.");
+        settings.ProxyMode = NetworkProxyMode.Inherit;
+        Check(settings.ResolveProxy() == (NetworkProxyMode.Direct, ""), "Inherit lost the legacy NoProxy behavior.");
+        settings.NoProxy = false;
+        Check(settings.ResolveProxy() == (NetworkProxyMode.Custom, settings.Proxy), "Inherit lost the legacy custom proxy.");
+
+        const string expectedError = "已选择自定义代理但未填写代理地址";
+        settings.ProxyMode = NetworkProxyMode.Custom;
+        settings.Proxy = "  ";
+        foreach (var engine in new[] { "Auto", "DirectHttp", "HlsDash", "Ytdlp" })
+        {
+            settings.EngineMode = engine;
+            var invalidProbe = M3u8Core.Probe(url, settings);
+            var invalidDownload = M3u8Core.Download(url, settings);
+            Check(!invalidProbe.Success && invalidProbe.Error == expectedError &&
+                !invalidDownload.Success && invalidDownload.Message == expectedError,
+                $"An empty Custom proxy was not rejected for {engine}.");
+        }
+        Check(server.Requests.Count == originalRequests, "Invalid proxy settings sent requests to the origin.");
+    }
+
+    private static async Task TestSharedCooldown(string dir)
+    {
+        var previous = M3u8Core.GetSessionOptions();
+        M3u8Core.ConfigureSession(new CoreSessionOptions { GlobalMaxConcurrentRequests = 1, PerHostMaxConcurrentRequests = 1 });
+        try
+        {
+            foreach (bool useHttpDate in new[] { false, true })
+            {
+                using var trigger = new LoopbackServer((request, response) =>
+                {
+                    if (request.Uri.Host == "127.0.0.1")
+                    {
+                        response.Redirect($"http://localhost:{request.Uri.Port}/limited.bin");
+                        return Task.CompletedTask;
+                    }
+                    if (request.Method == "GET")
+                    {
+                        response.StatusCode = 429;
+                        response.Headers["Retry-After"] = useHttpDate ? DateTimeOffset.UtcNow.AddSeconds(5).ToString("R") : "5";
+                        return Task.CompletedTask;
+                    }
+                    return LoopbackServer.FileAsync(request, response, SmallFile);
+                });
+                using var listener = new LoopbackServer((request, response) =>
+                    LoopbackServer.FileAsync(request, response, SmallFile));
+                var triggerSettings = Settings(dir, "trigger");
+                triggerSettings.RetryCount = "0";
+                var limited = M3u8Core.Download(trigger.Url("/limited.bin", useHttpDate ? "127.0.0.1" : "localhost"), triggerSettings);
+                Check(!limited.Success && limited.FailureKind == CoreFailureKind.RateLimited && limited.HttpStatusCode == 429,
+                    "The triggering task did not report HTTP 429.");
+
+                var waiting = new TaskCompletionSource<CoreProgress>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var progress = new CaptureProgress(value =>
+                {
+                    if (value.Stage == "RateLimitCooldown")
+                        waiting.TrySetResult(value);
+                });
+                using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+                string waitPath = useHttpDate ? "/extensionless-wait" : "/wait.bin";
+                var sameHost = Task.Run(() => M3u8Core.Download(listener.Url(waitPath, "LOCALHOST"),
+                    Settings(dir, "waiting"), progress: progress, cancellationToken: cancel.Token));
+                try
+                {
+                    var snapshot = await waiting.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                    Check(snapshot.ActiveRequests == 0 && listener.Requests.IsEmpty,
+                        "A request for the cooling host reached the listener or occupied a request slot.");
+
+                    var otherHost = await Task.Run(() => M3u8Core.Download(listener.Url("/other.bin", "127.0.0.1"),
+                        Settings(dir, "other"))).WaitAsync(TimeSpan.FromSeconds(2));
+                    CheckFile(otherHost, SmallFile);
+                    Check(!sameHost.IsCompleted && listener.Requests.All(request => request.Uri.AbsolutePath == "/other.bin"),
+                        "The same-host gate ended before the other host completed.");
+
+                    cancel.Cancel();
+                    var canceled = await sameHost.WaitAsync(TimeSpan.FromSeconds(1));
+                    Check(canceled.Canceled && canceled.FailureKind == CoreFailureKind.Canceled &&
+                        listener.Requests.All(request => request.Uri.AbsolutePath != waitPath),
+                        "Cancel did not stop a cooling request.");
+                }
+                finally
+                {
+                    cancel.Cancel();
+                    await sameHost;
+                }
+
+                // Wait for expiry without sleeping for a fixed duration, then check the original host can send again.
+                using var expiryTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+                var recovered = await Task.Run(() => M3u8Core.Download(listener.Url("/after.bin"),
+                    Settings(dir, "after"), cancellationToken: expiryTimeout.Token));
+                CheckFile(recovered, SmallFile);
+            }
+        }
+        finally { M3u8Core.ConfigureSession(previous); }
     }
 }

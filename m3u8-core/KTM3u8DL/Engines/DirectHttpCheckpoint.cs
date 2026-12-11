@@ -29,6 +29,19 @@ internal sealed class DirectHttpCheckpoint
 
     public bool HasValidator() => ETag != null || LastModified.HasValue;
 
+    public DirectHttpCheckpointInfo GetInfo()
+    {
+        var info = new DirectHttpCheckpointInfo { FileName = FileName, TotalBytes = Length, TotalChunks = ChunkCount };
+        for (int index = 0; index < ChunkCount; index++)
+        {
+            if (!IsComplete(index))
+                continue;
+            info.CompletedChunks++;
+            info.DownloadedBytes += ChunkLength(index);
+        }
+        return info;
+    }
+
     public static long DivideUp(long dividend, long divisor) => (dividend - 1) / divisor + 1;
 
     public static string ResourceKey(Uri uri) =>
@@ -55,6 +68,7 @@ internal sealed class DirectHttpCheckpoint
         public string DirectoryPath { get; }
         public string Part { get; }
         public string State { get; }
+        public string ResumeStaging => Part + ".resume";
         private string Staging => State + ".tmp";
         private readonly string lockPath;
 
@@ -114,6 +128,7 @@ internal sealed class DirectHttpCheckpoint
             File.Delete(State);
             File.Delete(Part);
             File.Delete(Staging);
+            File.Delete(ResumeStaging);
         }
     }
 }

@@ -40,9 +40,10 @@ public static class TaskHistoryService
                     ? Guid.NewGuid().ToString("N")[..16]
                     : r.TaskId;
                 string engineType = string.IsNullOrWhiteSpace(r.EngineType) ? "HlsDash" : r.EngineType;
-                bool hasCheckpoint = engineType == "DirectHttp"
-                    && !string.IsNullOrWhiteSpace(r.WorkDir)
-                    && M3u8Core.HasDirectHttpCheckpoint(r.WorkDir, taskId);
+                var cpInfo = engineType == "DirectHttp" && !string.IsNullOrWhiteSpace(r.WorkDir)
+                    ? M3u8Core.GetDirectHttpCheckpointInfo(r.WorkDir, taskId)
+                    : null;
+                bool hasCheckpoint = cpInfo != null;
                 bool canResume = hasCheckpoint && r.Status != "成功";
 
                 string status = r.Status is "排队中" or "启动中" or "解析中" or "下载中" or "合并中" or "兜底合并中" or "手动合并中"
@@ -82,6 +83,11 @@ public static class TaskHistoryService
                     OutputFilePath = r.OutputFilePath,
                     ResolutionTag = r.ResolutionTag,
                     DurationText = r.DurationText,
+                    SourcePageUrl = r.SourcePageUrl ?? "",
+                    FailureKind = canResume || status == "失败" ? r.FailureKind : CoreFailureKind.None,
+                    HttpStatusCode = canResume || status == "失败" ? r.HttpStatusCode : null,
+                    ResumableBytes = cpInfo?.DownloadedBytes ?? (canResume ? r.ResumableBytes : 0),
+                    ResumableTotalBytes = cpInfo?.TotalBytes ?? (canResume ? r.ResumableTotalBytes : 0),
                     AddedAt = r.AddedAt,
                     Options = r.Options ?? new TaskOptions()
                 });
@@ -127,6 +133,11 @@ public static class TaskHistoryService
                     OutputFilePath = t.OutputFilePath,
                     ResolutionTag = t.ResolutionTag,
                     DurationText = t.DurationText,
+                    SourcePageUrl = t.SourcePageUrl ?? "",
+                    FailureKind = t.FailureKind,
+                    HttpStatusCode = t.HttpStatusCode,
+                    ResumableBytes = t.ResumableBytes,
+                    ResumableTotalBytes = t.ResumableTotalBytes,
                     AddedAt = t.AddedAt,
                     Options = CloneSanitizedOptions(t.Options)
                 };
@@ -163,6 +174,7 @@ public static class TaskHistoryService
             WorkDir = src.WorkDir,
             Headers = SanitizeHeaders(src.Headers),
             Proxy = src.Proxy,
+            ProxyMode = src.ProxyMode,
             MaxThreads = src.MaxThreads,
             MinThreads = src.MinThreads,
             RetryCount = src.RetryCount,

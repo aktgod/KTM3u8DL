@@ -252,6 +252,19 @@
                                                                TextTrimming="CharacterEllipsis"
                                                                ToolTip="{Binding Message}" />
                                                 </Grid>
+
+                                                <!-- 任务卡恢复说明 -->
+                                                <Border Margin="0,6,0,0"
+                                                        Padding="8,4"
+                                                        CornerRadius="4"
+                                                        Background="{DynamicResource SystemFillColorCautionBackgroundBrush}"
+                                                        Visibility="{Binding RecoveryHint, Converter={StaticResource NullToVis}}">
+                                                    <TextBlock Text="{Binding RecoveryHint}"
+                                                               FontSize="11"
+                                                               Opacity="0.9"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               ToolTip="{Binding RecoveryHint}" />
+                                                </Border>
                                             </StackPanel>
 
                                             <!-- 右侧快捷操作按钮 -->
@@ -273,6 +286,15 @@
                                                            Visibility="{Binding CanResumeNow, Converter={StaticResource BoolToVis}}"
                                                            Tag="{Binding}"
                                                            Click="BtnTaskResume_Click" />
+
+                                                <ui:Button Icon="{ui:SymbolIcon Globe24}"
+                                                           Content="回来源页重抓"
+                                                           ToolTip="回到来源网页重新捕获新链接，校验一致后继续写入原断点"
+                                                           Appearance="Secondary"
+                                                           Margin="0,0,6,0"
+                                                           Visibility="{Binding CanRecaptureFromSource, Converter={StaticResource BoolToVis}}"
+                                                           Tag="{Binding}"
+                                                           Click="BtnTaskRecapture_Click" />
 
                                                 <ui:Button Icon="{ui:SymbolIcon Link24}"
                                                            ToolTip="更新下载链接并继续续传（适合签名链接过期）"
@@ -302,6 +324,13 @@
                                                            Visibility="{Binding CanOpenOutput, Converter={StaticResource BoolToVis}}"
                                                            Tag="{Binding}"
                                                            Click="BtnTaskPlay_Click" />
+
+                                                <ui:Button Icon="{ui:SymbolIcon ShieldCheckmark24}"
+                                                           ToolTip="计算 / 比对文件 SHA-256 校验值"
+                                                           Margin="0,0,6,0"
+                                                           Visibility="{Binding CanOpenOutput, Converter={StaticResource BoolToVis}}"
+                                                           Tag="{Binding}"
+                                                           Click="BtnTaskHash_Click" />
 
                                                 <ui:Button Icon="{ui:SymbolIcon Folder24}"
                                                            ToolTip="在资源管理器中定位"
@@ -469,8 +498,26 @@
                                 </Grid>
                                 <TextBlock Text="提示：全局请求上限与全局限速覆盖 DirectHttp 与 HLS 点播（保存后即时生效）；yt-dlp 限速在下次启动任务时生效。" FontSize="11" Opacity="0.6" Margin="0,0,0,8" />
 
-                                <TextBlock Text="默认代理地址" FontSize="12" Opacity="0.7" Margin="0,4,0,4" />
-                                <ui:TextBox x:Name="SetProxy" PlaceholderText="http://127.0.0.1:7890 或 socks5://127.0.0.1:7891" Margin="0,0,0,10" />
+                                <Grid Margin="0,4,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="220" />
+                                        <ColumnDefinition Width="12" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="默认网络出口策略" FontSize="12" Opacity="0.7" Margin="0,0,0,4" />
+                                        <ComboBox x:Name="SetProxyMode">
+                                            <ComboBoxItem Content="系统代理（默认）" Tag="SystemProxy" />
+                                            <ComboBoxItem Content="直连（不走代理）" Tag="Direct" />
+                                            <ComboBoxItem Content="自定义代理" Tag="Custom" />
+                                        </ComboBox>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock Text="默认代理地址（自定义代理时使用）" FontSize="12" Opacity="0.7" Margin="0,0,0,4" />
+                                        <ui:TextBox x:Name="SetProxy" PlaceholderText="http://127.0.0.1:7890 或 socks5://127.0.0.1:7891" />
+                                    </StackPanel>
+                                </Grid>
+                                <TextBlock Text="说明：上述网络出口用于下载与探测；内置浏览器网页嗅探流量为独立作用域。" FontSize="11" Opacity="0.58" Margin="0,-4,0,10" />
 
                                 <TextBlock Text="默认请求头 (Headers)" FontSize="12" Opacity="0.7" Margin="0,0,0,4" />
                                 <ui:TextBox x:Name="SetHeaders" PlaceholderText="Referer: ...|User-Agent: ..." />

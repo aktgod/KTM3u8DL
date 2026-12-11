@@ -5,6 +5,14 @@ using System.Text.Json.Serialization;
 
 namespace KTM3u8Downloader
 {
+    public enum NetworkProxyMode
+    {
+        Inherit = 0,
+        SystemProxy = 1,
+        Direct = 2,
+        Custom = 3
+    }
+
     /// <summary>
     /// 核心运行配置。字段与 GUI 的 AppSettings 对齐，CLI 与库模式共用同一套配置来源。
     /// 不再读取 config.txt / KT的自用m3u8下载器.args.txt / headers.txt，统一走 settings.json。
@@ -17,6 +25,7 @@ namespace KTM3u8Downloader
         public string WorkDir { get; set; } = "";
         public string Headers { get; set; } = "";
         public string Proxy { get; set; } = "";
+        public NetworkProxyMode ProxyMode { get; set; } = NetworkProxyMode.Inherit;
         public string MaxThreads { get; set; } = "32";
         public string MinThreads { get; set; } = "16";
         public string RetryCount { get; set; } = "15";
@@ -50,11 +59,29 @@ namespace KTM3u8Downloader
         public bool PreserveOriginalFileName { get; set; } = true;
         /// <summary>取消或可恢复失败后保留直链临时文件和检查点。</summary>
         public bool KeepPartialOnCancelOrFailure { get; set; } = true;
+        /// <summary>存在有效直链检查点时，要求链接通过原资源校验才能续传。</summary>
+        public bool RequireExistingCheckpointMatch { get; set; }
 
         public int? DirectHttpMaxConcurrency { get; set; }
         public int? HlsVodMaxConcurrency { get; set; }
         public int? YtdlpConcurrentFragments { get; set; }
         public long? YtdlpSpeedLimitBytesPerSecond { get; set; }
+
+        internal string ProxyConfigurationError =>
+            ProxyMode == NetworkProxyMode.Custom && string.IsNullOrWhiteSpace(Proxy)
+                ? "已选择自定义代理但未填写代理地址" : null;
+
+        internal (NetworkProxyMode Mode, string Address) ResolveProxy()
+        {
+            if (ProxyConfigurationError is { } error)
+                throw new InvalidOperationException(error);
+
+            var mode = ProxyMode;
+            if (mode == NetworkProxyMode.Inherit)
+                mode = NoProxy ? NetworkProxyMode.Direct : string.IsNullOrWhiteSpace(Proxy)
+                    ? NetworkProxyMode.SystemProxy : NetworkProxyMode.Custom;
+            return (mode, mode == NetworkProxyMode.Custom ? Proxy.Trim() : "");
+        }
 
         [JsonIgnore]
         public string SourcePath { get; private set; } = "";

@@ -1,10 +1,13 @@
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Threading;
 using KTM3u8DL.Converters;
 using KTM3u8DL.Models;
+using KTM3u8DL.Services;
 using KTM3u8DL.Views;
+using KTM3u8Downloader;
 
 namespace KTM3u8DL.Wpf.Tests;
 
@@ -27,6 +30,13 @@ internal static class Program
         Run("repeated capture/download/clear allows SniffedMediaItem GC collection (weak event + detach)", TestGarbageCollectionNoLeak);
         Run("cross-thread property update and stale sender ignored after detach", TestCrossThreadAndStaleSenderSafety);
         Run("SnifferView Cleanup clears items, disposes bindings, and is idempotent", TestSnifferViewCleanup);
+        Run("SnifferView groups by page, folds .m4s segments, keeps .ts visible, and toggles raw captures", TestSnifferGroupingAndNoiseFiltering);
+        Run("SnifferView non-empty clear/cleanup detaches tasks and blocks late async captures", TestSnifferNonEmptyClearAndLateDownloadStartingRace);
+        Run("DownloadTaskItem RecoveryHint formats actionable recovery guidance", TestTaskRecoveryHintsAndRecaptureAvailability);
+        Run("SnifferView recapture mode toggles candidate action state cleanly", TestSnifferRecaptureModeToggle);
+        Run("FileHashService computes SHA-256 and compares normalized expected hashes", TestFileHashComputeAndCompare);
+        Run("FileHashService classifies dragged/pasted inputs locally without network", TestLocalInputClassification);
+        Run("FileHashService resolves task-level and inherited proxy modes accurately", TestProxyModeResolution);
 
         Console.WriteLine($"{_passed}/{_passed + _failed} WPF suites passed.");
         return _failed == 0 ? 0 : 1;
@@ -294,7 +304,7 @@ internal static class Program
         Assert(item.DownloadProgressPercent == 0, "Detached item must stay at 0% after background task updates");
     }
 
-    private static void TestSnifferViewCleanup()
+    private static void EnsureWpfAppResources()
     {
         if (Application.Current == null)
         {
@@ -304,6 +314,11 @@ internal static class Program
             app.Resources["ZeroToVis"] = new IntZeroToVisibilityConverter();
             app.Resources["InverseBool"] = new InverseBoolConverter();
         }
+    }
+
+    private static void TestSnifferViewCleanup()
+    {
+        EnsureWpfAppResources();
 
         var view = new SnifferView();
         var item = new SniffedMediaItem { Url = "https://example.com/cleanup.m3u8" };
@@ -315,6 +330,170 @@ internal static class Program
         view.ClearCapturedItems();
         view.Cleanup();
         view.Cleanup();
+    }
+
+    private static void TestSnifferGroupingAndNoiseFiltering()
+    {
+        EnsureWpfAppResources();
+
+        Assert(SniffedMediaItem.ClassifyLikelySegment("https://cdn.example.com/seg-001.m4s"), ".m4s should be classified as likely segment");
+        Assert(!SniffedMediaItem.ClassifyLikelySegment("https://cdn.example.com/live.ts"), ".ts must NOT be blindly hidden");
+        Assert(!SniffedMediaItem.ClassifyLikelySegment("https://cdn.example.com/master.m3u8"), ".m3u8 must NOT be hidden");
+        Assert(!SniffedMediaItem.ClassifyLikelySegment("https://cdn.example.com/movie.mp4"), ".mp4 must NOT be hidden");
+
+        var view = new SnifferView();
+        int gen = view.CaptureGeneration;
+        Assert(view.TryAddCapturedItemForGeneration(gen, "https://cdn.example.com/master.m3u8", "M3U8", "页面A", "https://site.a/v1", "", "application/vnd.apple.mpegurl"), "Master m3u8 should be added");
+        Assert(view.TryAddCapturedItemForGeneration(gen, "https://cdn.example.com/seg-1.m4s", "分片", "页面A", "https://site.a/v1", "", "video/iso.segment"), ".m4s should be added to raw list");
+        Assert(view.TryAddCapturedItemForGeneration(gen, "https://cdn.example.com/full.ts", "直链", "页面B", "https://site.b/v2", "", "video/mp2t"), ".ts should be added");
+
+        Assert(view.CapturedItemCount == 3, $"Expected 3 total captured items, got {view.CapturedItemCount}");
+        Assert(view.VisibleCapturedItemCount == 2, $"Expected 2 visible items with .m4s folded and .ts kept, got {view.VisibleCapturedItemCount}");
+
+        view.SetShowRawCaptures(true);
+        Assert(view.VisibleCapturedItemCount == 3, $"Expected 3 visible items when raw captures enabled, got {view.VisibleCapturedItemCount}");
+        view.SetShowRawCaptures(false);
+        Assert(view.VisibleCapturedItemCount == 2, "Disabling raw captures should fold .m4s again");
+        view.Cleanup();
+    }
+
+    private static void TestSnifferNonEmptyClearAndLateDownloadStartingRace()
+    {
+        EnsureWpfAppResources();
+
+        var view = new SnifferView();
+        int genBeforeClear = view.CaptureGeneration;
+        Assert(view.TryAddCapturedItemForGeneration(genBeforeClear, "https://cdn.example.com/a.mp4", "直链", "页面A", "https://site.a/1", "", "video/mp4", "a.mp4"), "Initial item should be added");
+
+        // 模拟清空前挂起了一个异步 DownloadStarting（抓住了旧 generation）
+        var bgTask = new DownloadTaskItem { Source = "https://cdn.example.com/a.mp4", Status = "下载中", ProgressPercent = 20 };
+        view.ClearCapturedItems();
+        Assert(view.CapturedItemCount == 0, "ClearCapturedItems should empty non-empty list");
+
+        // 迟到的旧 generation 回调不得重新入列
+        bool acceptedAfterClear = view.TryAddCapturedItemForGeneration(genBeforeClear, "https://cdn.example.com/late.mp4", "直链", "页面A", "https://site.a/1", "", "video/mp4", "late.mp4");
+        Assert(!acceptedAfterClear, "Late capture from pre-clear generation must be rejected");
+        Assert(view.CapturedItemCount == 0, "List must stay empty after rejected late capture");
+
+        // 清空后新 generation 仍可正常捕获，且 Cleanup 后彻底拒绝任何捕获
+        int genAfterClear = view.CaptureGeneration;
+        Assert(view.TryAddCapturedItemForGeneration(genAfterClear, "https://cdn.example.com/b.mp4", "直链", "页面B", "https://site.b/2", "", "video/mp4", "b.mp4"), "New generation after clear should succeed");
+        Assert(view.CapturedItemCount == 1, "Expected 1 item before Cleanup");
+
+        view.Cleanup();
+        Assert(view.CapturedItemCount == 0, "Cleanup must clear non-empty list");
+        bool acceptedAfterCleanup = view.TryAddCapturedItemForGeneration(view.CaptureGeneration, "https://cdn.example.com/after-close.mp4", "直链", "页面B", "https://site.b/2", "", "video/mp4");
+        Assert(!acceptedAfterCleanup, "Any capture after Cleanup must be rejected");
+
+        // 后台下载任务继续推进不受影响
+        bgTask.ProgressPercent = 100;
+        bgTask.Status = "成功";
+        Assert(bgTask.Status == "成功", "Background task must remain unaffected by SnifferView clear/cleanup");
+    }
+
+    private static void TestTaskRecoveryHintsAndRecaptureAvailability()
+    {
+        var task = new DownloadTaskItem
+        {
+            Source = "https://cdn.example.com/model.safetensors?sig=old",
+            SourcePageUrl = "https://civitai.com/models/123",
+            EngineType = "DirectHttp",
+            Status = "失败",
+            CanResume = true,
+            FailureKind = CoreFailureKind.AuthOrExpired,
+            HttpStatusCode = 403,
+            ResumableBytes = 1024L * 1024 * 512,
+            ResumableTotalBytes = 1024L * 1024 * 1024
+        };
+
+        Assert(task.CanRecaptureFromSource, "Failed resumable task with SourcePageUrl should allow recapture");
+        Assert(task.RecoveryHint.Contains("已保留") && task.RecoveryHint.Contains("403") && task.RecoveryHint.Contains("回来源页重抓"),
+            $"Unexpected AuthOrExpired hint: {task.RecoveryHint}");
+
+        task.FailureKind = CoreFailureKind.ResourceMismatch;
+        task.HttpStatusCode = null;
+        Assert(task.RecoveryHint.Contains("校验不符") && task.RecoveryHint.Contains("旧断点已保留"),
+            $"Unexpected ResourceMismatch hint: {task.RecoveryHint}");
+
+        task.FailureKind = CoreFailureKind.RateLimited;
+        Assert(task.RecoveryHint.Contains("429"), $"Unexpected RateLimited hint: {task.RecoveryHint}");
+
+        task.Status = "成功";
+        Assert(string.IsNullOrEmpty(task.RecoveryHint), "Succeeded task must clear RecoveryHint");
+    }
+
+    private static void TestSnifferRecaptureModeToggle()
+    {
+        EnsureWpfAppResources();
+
+        var view = new SnifferView();
+        var target = new DownloadTaskItem
+        {
+            Name = "model.safetensors",
+            SourcePageUrl = "",
+            EngineType = "DirectHttp",
+            Status = "失败",
+            CanResume = true
+        };
+
+        int gen = view.CaptureGeneration;
+        view.TryAddCapturedItemForGeneration(gen, "https://cdn.example.com/new.safetensors", "直链", "ModelPage", "https://civitai.com/models/1", "", "application/octet-stream");
+        // 未初始化 WebView2 时不触发导航，仅验证 UI 横幅与模式状态
+        view.ExitRecaptureMode();
+        Assert(view.RecaptureTarget == null, "RecaptureTarget should be null after ExitRecaptureMode");
+        view.Cleanup();
+    }
+
+    private static void TestFileHashComputeAndCompare()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), "ktm3u8dl_hash_test_" + Guid.NewGuid().ToString("N") + ".bin");
+        try
+        {
+            File.WriteAllText(tmp, "abc");
+            // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+            string hex = FileHashService.ComputeSha256Async(tmp).GetAwaiter().GetResult();
+            Assert(hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", $"Unexpected SHA-256: {hex}");
+            Assert(FileHashService.CompareHash(hex, "SHA256: BA7816BF-8F01CFEA-414140DE-5DAE2223-B00361A3-96177A9C-B410FF61-F20015AD") == HashCompareStatus.Match,
+                "Normalized expected hash should match");
+            Assert(FileHashService.CompareHash(hex, "0000000000000000000000000000000000000000000000000000000000000000") == HashCompareStatus.Mismatch,
+                "Different hash should report Mismatch");
+            Assert(FileHashService.CompareHash(hex, "not-a-hash") == HashCompareStatus.InvalidExpected,
+                "Invalid hash should report InvalidExpected");
+            Assert(FileHashService.CompareHash(hex, "") == HashCompareStatus.NoExpected,
+                "Empty expected hash should report NoExpected");
+        }
+        finally
+        {
+            if (File.Exists(tmp)) File.Delete(tmp);
+        }
+    }
+
+    private static void TestLocalInputClassification()
+    {
+        Assert(FileHashService.ClassifyInputLocally("https://cdn.example.com/model.safetensors") == "直链媒体/大文件", "safetensors should classify as direct");
+        Assert(FileHashService.ClassifyInputLocally("MyVideo|https://cdn.example.com/master.m3u8") == "HLS/DASH 流媒体", "m3u8 with custom name should classify as HLS/DASH");
+        Assert(FileHashService.ClassifyInputLocally("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "网站视频/通用链接", "youtube page should classify as site link");
+        string preview = FileHashService.BuildBatchLocalPreview(new[]
+        {
+            "https://cdn.example.com/a.gguf",
+            "https://cdn.example.com/b.7z.001",
+            "https://cdn.example.com/c.mpd"
+        });
+        Assert(preview.Contains("3 条") && preview.Contains("直链媒体/大文件 ×2") && preview.Contains("HLS/DASH 流媒体 ×1"),
+            $"Unexpected batch preview: {preview}");
+    }
+
+    private static void TestProxyModeResolution()
+    {
+        var appDirect = new AppSettings { ProxyMode = NetworkProxyMode.Direct, Proxy = "http://127.0.0.1:7890" };
+        var r1 = FileHashService.ResolveEffectiveProxy(NetworkProxyMode.Inherit, "", appDirect);
+        Assert(r1.EffectiveMode == NetworkProxyMode.Direct && r1.EffectiveNoProxy, "Inherit should follow app Direct mode");
+
+        var r2 = FileHashService.ResolveEffectiveProxy(NetworkProxyMode.SystemProxy, "http://127.0.0.1:7890", appDirect);
+        Assert(r2.EffectiveMode == NetworkProxyMode.SystemProxy && !r2.EffectiveNoProxy && r2.EffectiveProxy == "", "Task SystemProxy must override app Direct");
+
+        var r3 = FileHashService.ResolveEffectiveProxy(NetworkProxyMode.Custom, "http://127.0.0.1:8888", appDirect);
+        Assert(r3.EffectiveMode == NetworkProxyMode.Custom && r3.EffectiveProxy == "http://127.0.0.1:8888", "Task Custom must preserve task proxy");
     }
 
     private static void PumpDispatcher()

@@ -36,10 +36,50 @@ public partial class NewTaskWindow : FluentWindow
             TxtSource.Text = initialUrl;
         if (!string.IsNullOrWhiteSpace(initialName))
             TxtCustomName.Text = Services.TaskFactory.SanitizeFileName(initialName);
+
+        UpdateProxyInputState();
+        UpdateLocalPreview();
     }
 
     private string SelectedEngineMode =>
         (CmbEngineMode.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Tag?.ToString() ?? "Auto";
+
+    private NetworkProxyMode SelectedProxyMode =>
+        (CmbProxyMode.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Tag?.ToString() switch
+        {
+            "SystemProxy" => NetworkProxyMode.SystemProxy,
+            "Direct" => NetworkProxyMode.Direct,
+            "Custom" => NetworkProxyMode.Custom,
+            _ => NetworkProxyMode.Inherit
+        };
+
+    private void CmbProxyMode_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded && TxtProxy == null) return;
+        UpdateProxyInputState();
+    }
+
+    private void UpdateProxyInputState()
+    {
+        if (TxtProxy == null) return;
+        var mode = SelectedProxyMode;
+        TxtProxy.IsEnabled = mode == NetworkProxyMode.Custom;
+        if (TxtProxyScopeHint != null)
+        {
+            var resolved = FileHashService.ResolveEffectiveProxy(mode, TxtProxy.Text, _settings);
+            TxtProxyScopeHint.Text = $"当前生效：{FileHashService.FormatProxyModeLabel(resolved.EffectiveMode, resolved.EffectiveProxy)}（探测与下载共用；内置浏览器流量独立）";
+        }
+    }
+
+    private void TxtSource_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e) => UpdateLocalPreview();
+
+    private void UpdateLocalPreview()
+    {
+        if (TxtLocalPreview == null) return;
+        string preview = FileHashService.BuildBatchLocalPreview(GetInputLines());
+        TxtLocalPreview.Text = preview;
+        TxtLocalPreview.Visibility = string.IsNullOrEmpty(preview) ? Visibility.Collapsed : Visibility.Visible;
+    }
 
     private void TxtSource_PreviewDragOver(object sender, DragEventArgs e)
     {
@@ -100,6 +140,13 @@ public partial class NewTaskWindow : FluentWindow
         int pipe = first.IndexOf('|');
         string probeUrl = (pipe > 0 && pipe < first.Length - 1) ? first[(pipe + 1)..].Trim() : first;
 
+        var resolvedProxy = FileHashService.ResolveEffectiveProxy(SelectedProxyMode, TxtProxy.Text, _settings);
+        if (resolvedProxy.EffectiveMode == NetworkProxyMode.Custom && string.IsNullOrWhiteSpace(resolvedProxy.EffectiveProxy))
+        {
+            System.Windows.MessageBox.Show("已选择「自定义代理」，请先填写代理地址。", "提示");
+            return;
+        }
+
         BtnProbe.IsEnabled = false;
         BtnProbe.Content = "解析中...";
         ProbePanel.Visibility = Visibility.Collapsed;
@@ -107,8 +154,9 @@ public partial class NewTaskWindow : FluentWindow
         var coreSettings = new CoreSettings
         {
             Headers = TxtHeaders.Text.Trim(),
-            Proxy = TxtProxy.Text.Trim(),
-            NoProxy = _settings.NoProxy,
+            Proxy = resolvedProxy.EffectiveProxy,
+            NoProxy = resolvedProxy.EffectiveNoProxy,
+            ProxyMode = resolvedProxy.EffectiveMode,
             TimeOut = _settings.TimeOut,
             EngineMode = SelectedEngineMode,
             CookieFile = ChkUseBrowserCookies.IsChecked == true ? _cookieFilePath : ""
@@ -234,11 +282,19 @@ public partial class NewTaskWindow : FluentWindow
             ? baseWorkDir
             : Path.Combine(baseWorkDir, subFolder);
 
+        var resolvedProxy = FileHashService.ResolveEffectiveProxy(SelectedProxyMode, TxtProxy.Text, _settings);
+        if (resolvedProxy.EffectiveMode == NetworkProxyMode.Custom && string.IsNullOrWhiteSpace(resolvedProxy.EffectiveProxy))
+        {
+            System.Windows.MessageBox.Show("已选择「自定义代理」，请先填写代理地址。", "提示");
+            return;
+        }
+
         var options = new TaskOptions
         {
             WorkDir = targetWorkDir,
             Headers = TxtHeaders.Text.Trim(),
-            Proxy = TxtProxy.Text.Trim(),
+            Proxy = resolvedProxy.EffectiveProxy,
+            ProxyMode = resolvedProxy.EffectiveMode,
             MaxThreads = int.TryParse(_settings.MaxThreads, out int mx) ? Math.Max(1, mx) : 32,
             MinThreads = int.TryParse(_settings.MinThreads, out int mn) ? Math.Max(1, mn) : 16,
             RetryCount = int.TryParse(_settings.RetryCount, out int rt) ? Math.Max(0, rt) : 15,
@@ -247,7 +303,7 @@ public partial class NewTaskWindow : FluentWindow
             BinaryMerge = ChkBinaryMerge.IsChecked == true,
             NoMerge = _settings.NoMerge,
             DeleteTemp = ChkDelTemp.IsChecked == true,
-            NoProxy = _settings.NoProxy,
+            NoProxy = resolvedProxy.EffectiveNoProxy,
             AudioOnly = ChkAudioOnly.IsChecked == true,
             ParseOnly = _settings.ParseOnly,
             FastStart = ChkFastStart.IsChecked == true,

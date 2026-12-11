@@ -108,6 +108,11 @@ namespace KTM3u8Downloader.Engines
         public static ProbeResult Probe(string url, CoreSettings settings, CancellationToken ct)
         {
             var res = new ProbeResult { EngineDetected = "Ytdlp", IsVod = true };
+            if (settings?.ProxyConfigurationError is { } proxyError)
+            {
+                res.Error = proxyError;
+                return res;
+            }
             string exe = FindYtdlpPath(settings?.YtdlpPath);
             if (string.IsNullOrEmpty(exe))
             {
@@ -217,6 +222,12 @@ namespace KTM3u8Downloader.Engines
             Action<string, int> logSink)
         {
             string taskId = string.IsNullOrWhiteSpace(saveName) ? Guid.NewGuid().ToString("N") : saveName;
+            if (settings?.ProxyConfigurationError is { } proxyError)
+                return new CoreResult
+                {
+                    ExitCode = -1, TaskId = taskId, EngineUsed = "Ytdlp", Settings = settings,
+                    Message = proxyError, FailureKind = CoreFailureKind.Unknown
+                };
             string exe = FindYtdlpPath(settings?.YtdlpPath);
             if (string.IsNullOrEmpty(exe))
             {
@@ -432,10 +443,11 @@ namespace KTM3u8Downloader.Engines
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(settings.Proxy) && !settings.NoProxy)
+            var proxy = settings.ResolveProxy();
+            if (proxy.Mode is NetworkProxyMode.Direct or NetworkProxyMode.Custom)
             {
                 args.Add("--proxy");
-                args.Add(settings.Proxy);
+                args.Add(proxy.Address);
             }
 
             if (!string.IsNullOrWhiteSpace(settings.CookieFile) && File.Exists(settings.CookieFile))

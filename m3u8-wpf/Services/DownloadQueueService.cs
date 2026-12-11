@@ -186,14 +186,15 @@ public sealed class DownloadQueueService
         Pump();
     }
 
-    public void EnqueueResume(DownloadTaskItem task)
+    public void EnqueueResume(DownloadTaskItem task, bool requireCheckpointMatch = false)
     {
         if (_shuttingDown || task == null) return;
         task.Cancelled = false;
         task.Failed = false;
+        task.Options.RequireExistingCheckpointMatch = requireCheckpointMatch;
         task.Status = "排队中";
         task.Speed = "";
-        task.Message = "准备续传...";
+        task.Message = requireCheckpointMatch ? "正在校验新链接并准备续传..." : "准备续传...";
         Enqueue(task);
     }
 

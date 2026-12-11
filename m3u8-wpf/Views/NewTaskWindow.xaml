@@ -36,6 +36,7 @@
                                 VerticalScrollBarVisibility="Auto"
                                 PlaceholderText="粘贴 m3u8 / mpd / .zip / .7z.001 / .safetensors / .gguf 直链或视频网页链接，一行一个"
                                 AllowDrop="True"
+                                TextChanged="TxtSource_TextChanged"
                                 PreviewDragOver="TxtSource_PreviewDragOver"
                                 Drop="TxtSource_Drop" />
                     <StackPanel Grid.Column="1" Margin="10,0,0,0" Width="118">
@@ -52,6 +53,14 @@
                                    Click="BtnProbe_Click" />
                     </StackPanel>
                 </Grid>
+
+                <!-- 本地快速预判提示（不联网） -->
+                <TextBlock x:Name="TxtLocalPreview"
+                           FontSize="11"
+                           Opacity="0.72"
+                           Foreground="{DynamicResource SystemAccentColorPrimaryBrush}"
+                           Margin="2,6,0,0"
+                           Visibility="Collapsed" />
 
                 <!-- 预解析结果面板 -->
                 <ui:Card x:Name="ProbePanel" Margin="0,12,0,0" Visibility="Collapsed" Padding="14">
@@ -136,14 +145,36 @@
                            FontSize="12" Opacity="0.75" Margin="0,10,0,6" />
                 <ui:TextBox x:Name="TxtSubFolder" PlaceholderText="例如：Cyberpunk_Mod（留空直接保存在上方输出目录）" />
 
+                <!-- 本次任务网络出口策略 -->
+                <Grid Margin="0,12,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="210" />
+                        <ColumnDefinition Width="12" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="网络出口策略" FontSize="12" Opacity="0.75" Margin="0,0,0,6" />
+                        <ComboBox x:Name="CmbProxyMode" SelectedIndex="0" SelectionChanged="CmbProxyMode_SelectionChanged">
+                            <ComboBoxItem Content="跟随全局设置" Tag="Inherit" />
+                            <ComboBoxItem Content="系统代理" Tag="SystemProxy" />
+                            <ComboBoxItem Content="直连（不走代理）" Tag="Direct" />
+                            <ComboBoxItem Content="自定义代理" Tag="Custom" />
+                        </ComboBox>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                        <TextBlock Text="自定义代理地址（选「自定义代理」时生效）" FontSize="12" Opacity="0.75" Margin="0,0,0,6" />
+                        <ui:TextBox x:Name="TxtProxy" PlaceholderText="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:7891" />
+                    </StackPanel>
+                </Grid>
+                <TextBlock x:Name="TxtProxyScopeHint"
+                           Text="说明：探测与下载共用此网络出口；内置浏览器网页嗅探流量为独立作用域。"
+                           FontSize="11" Opacity="0.58" Margin="0,4,0,0" />
+
                 <!-- 折叠高级覆盖选项 -->
-                <Expander Header="本次任务高级选项（请求头 / 代理 / 合并方式）" Margin="0,14,0,0">
+                <Expander Header="本次任务高级选项（请求头 / 合并方式）" Margin="0,12,0,0">
                     <StackPanel Margin="0,8,0,0">
                         <TextBlock Text="自定义请求头（Headers）" FontSize="12" Opacity="0.75" Margin="0,0,0,4" />
                         <ui:TextBox x:Name="TxtHeaders" PlaceholderText="例如：Referer: https://example.com|User-Agent: Mozilla/5.0..." Margin="0,0,0,10" />
-
-                        <TextBlock Text="代理地址（Proxy）" FontSize="12" Opacity="0.75" Margin="0,0,0,4" />
-                        <ui:TextBox x:Name="TxtProxy" PlaceholderText="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:7891" Margin="0,0,0,10" />
 
                         <WrapPanel>
                             <CheckBox x:Name="ChkUseBrowserCookies" Content="附带内置浏览器 Cookie（支持直链登录站与 yt-dlp）" Margin="0,0,16,6" />

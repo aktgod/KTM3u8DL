@@ -74,6 +74,7 @@ public sealed class CoreRunner
             WorkDir = o.WorkDir,
             Headers = o.Headers,
             Proxy = o.Proxy,
+            ProxyMode = o.ProxyMode,
             MaxThreads = o.PerTaskMaxThreads.ToString(),
             MinThreads = o.PerTaskMinThreads.ToString(),
             RetryCount = o.RetryCount > 0 ? o.RetryCount.ToString() : "0",
@@ -93,7 +94,8 @@ public sealed class CoreRunner
             DirectHttpMaxConcurrency = o.DirectHttpMaxConcurrency,
             HlsVodMaxConcurrency = o.HlsVodMaxConcurrency,
             YtdlpConcurrentFragments = o.YtdlpConcurrentFragments,
-            YtdlpSpeedLimitBytesPerSecond = o.YtdlpSpeedLimitBytesPerSecond
+            YtdlpSpeedLimitBytesPerSecond = o.YtdlpSpeedLimitBytesPerSecond,
+            RequireExistingCheckpointMatch = o.RequireExistingCheckpointMatch
         };
     }
 
