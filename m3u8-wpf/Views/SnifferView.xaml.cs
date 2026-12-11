@@ -52,6 +52,9 @@ public partial class SnifferView : UserControl
             // 新窗口拦截：在当前页打开，避免弹出独立浏览器窗口丢失嗅探上下文
             core.NewWindowRequested += Core_NewWindowRequested;
 
+            // 拦截 WebView2 默认下载：禁止后台静默下载到系统默认下载目录，改为加入右侧捕获列表由下载器接管
+            core.DownloadStarting += Core_DownloadStarting;
+
             _initialized = true;
             InitOverlay.Visibility = Visibility.Collapsed;
             core.Navigate("https://www.bing.com");
@@ -102,7 +105,9 @@ public partial class SnifferView : UserControl
             }
             catch { }
 
-            string mediaType = url.Contains(".mpd", StringComparison.OrdinalIgnoreCase) ? "MPD" : "M3U8";
+            string mediaType = url.Contains(".mpd", StringComparison.OrdinalIgnoreCase) ? "MPD"
+                : url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase) ? "M3U8"
+                : "直链";
             AddCapturedItem(url, mediaType, pageTitle, pageUrl, string.Join("|", headersList), "");
         }
         catch { }
@@ -147,16 +152,26 @@ public partial class SnifferView : UserControl
         catch { }
     }
 
-    private void AddCapturedItem(string url, string mediaType, string pageTitle, string pageUrl, string headers, string contentType)
+    private void AddCapturedItem(string url, string mediaType, string pageTitle, string pageUrl, string headers, string contentType, string suggestedFileName = "")
     {
         Dispatcher.BeginInvoke(() =>
         {
-            if (!_seenUrls.Add(url)) return;
+            if (!_seenUrls.Add(url))
+            {
+                if (!string.IsNullOrWhiteSpace(suggestedFileName))
+                {
+                    var existing = _items.FirstOrDefault(x => string.Equals(x.Url, url, StringComparison.OrdinalIgnoreCase));
+                    if (existing != null && string.IsNullOrWhiteSpace(existing.SuggestedFileName))
+                        existing.SuggestedFileName = suggestedFileName;
+                }
+                return;
+            }
             _items.Insert(0, new SniffedMediaItem
             {
                 Url = url,
                 MediaType = mediaType,
                 PageTitle = pageTitle,
+                SuggestedFileName = suggestedFileName ?? "",
                 PageUrl = pageUrl,
                 Headers = headers,
                 ContentType = contentType
@@ -259,6 +274,51 @@ public partial class SnifferView : UserControl
             WebView.CoreWebView2?.Navigate(e.Uri);
     }
 
+    private async void Core_DownloadStarting(object sender, CoreWebView2DownloadStartingEventArgs e)
+    {
+        // 取消 WebView2 自带后台下载，防止静默写入系统默认下载目录
+        e.Cancel = true;
+        e.Handled = true;
+
+        try
+        {
+            string url = e.DownloadOperation?.Uri ?? "";
+            if (string.IsNullOrWhiteSpace(url) || !url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                return;
+
+            string suggestedName = "";
+            if (!string.IsNullOrWhiteSpace(e.ResultFilePath))
+                suggestedName = Path.GetFileName(e.ResultFilePath);
+
+            string mime = e.DownloadOperation?.MimeType ?? "";
+            string pageTitle = WebView.CoreWebView2?.DocumentTitle ?? "";
+            string pageUrl = WebView.CoreWebView2?.Source ?? "";
+
+            var headersList = new List<string>();
+            if (!string.IsNullOrWhiteSpace(pageUrl) && pageUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                headersList.Add($"Referer: {pageUrl.Replace("|", "").Replace("\r", "").Replace("\n", "")}");
+
+            try
+            {
+                var cookies = await WebView.CoreWebView2.CookieManager.GetCookiesAsync(url);
+                if (cookies != null && cookies.Count > 0)
+                {
+                    string cookieStr = string.Join("; ", cookies.Select(c => $"{c.Name}={c.Value}"));
+                    cookieStr = cookieStr.Replace("|", "").Replace("\r", "").Replace("\n", "");
+                    headersList.Add($"Cookie: {cookieStr}");
+                }
+            }
+            catch { }
+
+            string mediaType = url.Contains(".mpd", StringComparison.OrdinalIgnoreCase) ? "MPD"
+                : url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase) ? "M3U8"
+                : "直链";
+
+            AddCapturedItem(url, mediaType, pageTitle, pageUrl, string.Join("|", headersList), mime, suggestedName);
+        }
+        catch { }
+    }
+
     public bool ContainsItem(SniffedMediaItem item) => item != null && _items.Contains(item);
 
     public void ClearCapturedItems()
@@ -281,6 +341,7 @@ public partial class SnifferView : UserControl
             core.WebResourceRequested -= Core_WebResourceRequested;
             core.WebResourceResponseReceived -= Core_WebResourceResponseReceived;
             core.NewWindowRequested -= Core_NewWindowRequested;
+            core.DownloadStarting -= Core_DownloadStarting;
         }
     }
 

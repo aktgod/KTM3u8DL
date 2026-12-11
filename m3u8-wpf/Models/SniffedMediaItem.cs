@@ -13,6 +13,7 @@ public sealed class SniffedMediaItem : INotifyPropertyChanged, IDisposable
 
     public string Url { get; set; } = "";
     public string PageTitle { get; set; } = "";
+    public string SuggestedFileName { get; set; } = "";
     public string PageUrl { get; set; } = "";
     public string MediaType { get; set; } = "M3U8";
     public string Headers { get; set; } = "";
@@ -21,7 +22,9 @@ public sealed class SniffedMediaItem : INotifyPropertyChanged, IDisposable
 
     public string TimeText => CapturedAt.ToString("HH:mm:ss");
 
-    public string DisplayTitle => string.IsNullOrWhiteSpace(PageTitle) ? Url : PageTitle;
+    public string DisplayTitle =>
+        !string.IsNullOrWhiteSpace(SuggestedFileName) ? SuggestedFileName :
+        !string.IsNullOrWhiteSpace(PageTitle) ? PageTitle : Url;
 
     public bool HasHeaders => !string.IsNullOrWhiteSpace(Headers);
 

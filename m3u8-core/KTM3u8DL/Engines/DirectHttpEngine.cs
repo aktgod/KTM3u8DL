@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -890,15 +891,42 @@ namespace KTM3u8Downloader.Engines
                 return name;
 
             string explicitName = CleanFileName(saveName);
-            if (explicitName.Length != 0 && Path.HasExtension(explicitName))
-                return explicitName;
             string extension = new[] { remoteName, urlName, finalName }.Select(GetFileExtension)
                 .FirstOrDefault(ext => ext.Length != 0) ?? MimeExtension(remote.ContentType);
+            if (explicitName.Length != 0 && HasLikelyFileExtension(explicitName, extension))
+                return explicitName;
             if (explicitName.Length != 0)
                 return explicitName + extension;
             if (!preserveOriginal && remoteName.Length != 0)
                 return remoteName[..(remoteName.Length - GetFileExtension(remoteName).Length)] + extension;
             return "download_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + extension;
+        }
+
+        private static readonly HashSet<string> KnownFileExtensions = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ".mp4", ".flv", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v", ".wmv",
+            ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac", ".opus",
+            ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst", ".iso", ".img", ".dmg", ".cab",
+            ".exe", ".msi", ".apk", ".deb", ".rpm", ".pkg", ".appimage",
+            ".safetensors", ".ckpt", ".gguf", ".pt", ".pth", ".onnx", ".bin", ".model", ".weights", ".pkl", ".h5", ".parquet",
+            ".pdf", ".txt", ".json", ".csv", ".xml", ".srt", ".ass", ".vtt"
+        };
+
+        private static readonly Regex VolumeExtPattern = new(
+            @"^\.(?:z[0-9]{2}|r[0-9]{2}|[0-9]{3})$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static bool HasLikelyFileExtension(string fileName, string detectedExtension)
+        {
+            if (CompoundExtension.IsMatch(fileName))
+                return true;
+            string ext = Path.GetExtension(fileName);
+            if (string.IsNullOrEmpty(ext))
+                return false;
+            if (!string.IsNullOrEmpty(detectedExtension) &&
+                ext.Equals(detectedExtension, StringComparison.OrdinalIgnoreCase))
+                return true;
+            return KnownFileExtensions.Contains(ext) || VolumeExtPattern.IsMatch(ext);
         }
 
         private static string GetUrlFileName(Uri uri) => uri == null || uri.AbsolutePath.EndsWith('/') ? "" :

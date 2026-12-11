@@ -146,9 +146,10 @@ public partial class MainWindow : FluentWindow
     private async void OnSnifferDownloadRequested(SniffedMediaItem item, bool directEnqueue)
     {
         string headers = string.IsNullOrWhiteSpace(item.Headers) ? _settings.Headers : item.Headers;
+        string preferredName = ChooseSniffedCustomName(item);
         if (!directEnqueue)
         {
-            OpenNewTaskDialog(item.Url, item.PageTitle, headers, item);
+            OpenNewTaskDialog(item.Url, preferredName, headers, item);
             return;
         }
 
@@ -193,7 +194,7 @@ public partial class MainWindow : FluentWindow
                 }
             };
 
-            var task = Services.TaskFactory.Create(item.Url, options, item.PageTitle);
+            var task = Services.TaskFactory.Create(item.Url, options, preferredName);
             task.Message = "来自网页嗅探（已附带请求头）";
             if (!item.IsDisposed && SnifferPanel.ContainsItem(item))
                 item.AttachTask(task);
@@ -208,6 +209,31 @@ public partial class MainWindow : FluentWindow
             item.IsEnqueuing = false;
             AppendGlobalLog($">>> 网页嗅探入队失败：{ex.Message}");
         }
+    }
+
+    private static string ChooseSniffedCustomName(SniffedMediaItem item)
+    {
+        if (!string.IsNullOrWhiteSpace(item.SuggestedFileName))
+            return item.SuggestedFileName;
+
+        string title = item.PageTitle?.Trim() ?? "";
+        if (string.IsNullOrWhiteSpace(title))
+            return null;
+
+        // 打开直链下载 URL 时，WebView2 的 DocumentTitle 往往是域名/URL 本身；交给后端按远端真实文件名（含 .mp4 等后缀）落盘
+        if (item.MediaType == "直链")
+        {
+            if (title.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                title.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                title.Equals(item.Url, StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (Uri.TryCreate(item.Url, UriKind.Absolute, out var uri) &&
+                (title.Equals(uri.Host, StringComparison.OrdinalIgnoreCase) ||
+                 title.Contains(uri.Host + "/", StringComparison.OrdinalIgnoreCase)))
+                return null;
+        }
+
+        return title;
     }
 
     private void Window_PreviewDragOver(object sender, DragEventArgs e)
